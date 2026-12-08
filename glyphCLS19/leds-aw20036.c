@@ -30,7 +30,7 @@
 #include <linux/interrupt.h>
 #include <linux/debugfs.h>
 #include <linux/miscdevice.h>
-#include <linux/completion.h>
+#include <linux/cleanup.h>
 #include <linux/mman.h>
 #include <linux/poll.h>
 #include <asm/uaccess.h>
@@ -282,6 +282,8 @@ static void aw20036_brightness_work(struct work_struct *work)
 
 	pr_info("%s: enter\n", __func__);
 
+	guard(mutex)(&aw20036->cfg_lock);
+
 	if (aw20036->cdev.brightness > aw20036->cdev.max_brightness)
 		aw20036->cdev.brightness = aw20036->cdev.max_brightness;
 
@@ -519,6 +521,8 @@ static int aw20036_led_init(struct aw20036 *aw20036)
 
 static void aw20036_hw_reinit(struct aw20036 *aw20036)
 {
+	lockdep_assert_held(&aw20036->cfg_lock);
+
 	if (atomic_read(&aw20036->hw_init) == 1) {
 		aw20036_hw_reset(aw20036);
 		aw20036_led_init(aw20036);
@@ -536,13 +540,21 @@ static void aw20036_hw_reinit(struct aw20036 *aw20036)
 static irqreturn_t aw20036_irq(int irq, void *data)
 {
 	struct aw20036 *aw20036 = data;
-	unsigned char reg_val;
+	unsigned char page, reg_val;
+	int ret;
 
-	pr_info("%s: enter\n", __func__);
-
-	aw20036_i2c_read(aw20036, REG_ISRFLT, &reg_val);
-	pr_info("%s: reg INTST=0x%x\n", __func__, reg_val);
-	pr_info("%s exit\n", __func__);
+	guard(mutex)(&aw20036->cfg_lock);
+	ret = aw20036_i2c_read(aw20036, REG_PAGE, &page);
+	if (ret < 0)
+		return IRQ_HANDLED;
+	if (page != AW20036_REG_PAGE0 &&
+	    aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0) < 0)
+		return IRQ_HANDLED;
+	ret = aw20036_i2c_read(aw20036, REG_ISRFLT, &reg_val);
+	if (page != AW20036_REG_PAGE0)
+		aw20036_reg_page_cfg(aw20036, page);
+	if (ret >= 0)
+		pr_info("%s: reg INTST=0x%x\n", __func__, reg_val);
 
 	return IRQ_HANDLED;
 }
@@ -637,7 +649,8 @@ static void aw20036_breath_pattern_0(struct aw20036 *aw20036,  unsigned char *da
 	led4 = data[10] & allON;
 	led5 = data[11] & allON;
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE3);//set PATn to pattern, step c
+	if (aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE3) < 0)
+		return;
 	for (i = 0; i < 36; i ++ ) {
 		ledOn = 0;
 		if (i < 6) {
@@ -670,11 +683,11 @@ static void aw20036_breath_pattern_0(struct aw20036 *aw20036,  unsigned char *da
 		}
 	}
 
-	if(aw20036->vip_notification== 0){
-		return ;
-	}
+	if (!READ_ONCE(aw20036->vip_notification))
+		return;
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
+	if (aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0) < 0)
+		return;
 	aw20036_i2c_write(aw20036, REG_PAT0T0, T1T2); //set Time and fade, step d
 	aw20036_i2c_write(aw20036, REG_PAT0T1, T3T4);
 	aw20036_i2c_write(aw20036, REG_FADEH0, maxbrihtness);
@@ -711,7 +724,8 @@ static void aw20036_breath_pattern_1(struct aw20036 *aw20036, unsigned char *dat
 	led4 = data[10] & allON;
 	led5 = data[11] & allON;
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE3);//set PATn to pattern, step c
+	if (aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE3) < 0)
+		return;
 	for (i = 0; i < 36; i ++ ) {
 		ledOn = 0;
 		if (i < 6) {
@@ -745,11 +759,11 @@ static void aw20036_breath_pattern_1(struct aw20036 *aw20036, unsigned char *dat
 		}
 	}
 
-	if(aw20036->vip_notification== 0){
-		return ;
-	}
+	if (!READ_ONCE(aw20036->vip_notification))
+		return;
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
+	if (aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0) < 0)
+		return;
 	aw20036_i2c_write(aw20036, REG_PAT1T0, T1T2); //set Time and fade, step d
 	aw20036_i2c_write(aw20036, REG_PAT1T1, T3T4);
 	aw20036_i2c_write(aw20036, REG_FADEH1, maxbrihtness);
@@ -786,7 +800,8 @@ static void aw20036_breath_pattern_2(struct aw20036 *aw20036,  unsigned char *da
 	led4 = data[10] & allON;
 	led5 = data[11] & allON;
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE3);//set PATn to pattern, step c
+	if (aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE3) < 0)
+		return;
 	for (i = 0; i < 36; i ++ ) {
 		ledOn = 0;
 		if (i < 6) {
@@ -819,11 +834,11 @@ static void aw20036_breath_pattern_2(struct aw20036 *aw20036,  unsigned char *da
 		}
 	}
 
-	if(aw20036->vip_notification== 0){
-		return ;
-	}
+	if (!READ_ONCE(aw20036->vip_notification))
+		return;
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
+	if (aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0) < 0)
+		return;
 	aw20036_i2c_write(aw20036, REG_PAT2T0, T1T2); //set Time and fade, step d
 	aw20036_i2c_write(aw20036, REG_PAT2T1, T3T4);
 	aw20036_i2c_write(aw20036, REG_FADEH2, maxbrihtness);
@@ -847,8 +862,10 @@ static ssize_t aw20036_reg_store(struct device *dev,
 
 	unsigned int databuf[2] = { 0, 0 };
 
-	if (sscanf(buf, "%x %x", &databuf[0], &databuf[1]) == 2)
+	if (sscanf(buf, "%x %x", &databuf[0], &databuf[1]) == 2) {
+		guard(mutex)(&aw20036->cfg_lock);
 		aw20036_i2c_write(aw20036, databuf[0], databuf[1]);
+	}
 	return count;
 }
 
@@ -861,8 +878,12 @@ static ssize_t aw20036_reg_show(struct device *dev,
 	unsigned int i = 0;
 	unsigned char reg_val = 0;
 	unsigned char reg_page = 0;
+	int ret;
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
+	guard(mutex)(&aw20036->cfg_lock);
+	ret = aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
+	if (ret < 0)
+		return ret;
 	for (i = 0; i < AW20036_REG_MAX; i++) {
 		if (!reg_page) {
 			if (!(aw20036_reg_access[i] & REG_RD_ACCESS))
@@ -885,6 +906,7 @@ static ssize_t aw20036_hwen_store(struct device *dev,
 	unsigned int databuf[1] = { 0 };
 
 	if (sscanf(buf, "%d", &databuf[0]) == 1) {
+		guard(mutex)(&aw20036->cfg_lock);
 		if (databuf[0] == 1){
 			aw20036_hw_reset(aw20036);
 			aw20036->operating_mode =2;
@@ -925,6 +947,7 @@ static ssize_t aw20036_imax_store(struct device *dev,
 		return ret;
 	if (databuf[0] > 0xf)
 		return -ERANGE;
+	guard(mutex)(&aw20036->cfg_lock);
 	ret = aw20036_imax_cfg(aw20036, databuf[0]);
 	if (ret < 0)
 		return ret;
@@ -1004,6 +1027,7 @@ static ssize_t aw20036_effect_store(struct device *dev,
 #else
 	return -EOPNOTSUPP;
 #endif
+	guard(mutex)(&aw20036->cfg_lock);
 	aw20036->effect = databuf[0];
 #if defined(AW20036_BIN_CONFIG)
 	aw20036_cfg_update(aw20036);
@@ -1023,14 +1047,65 @@ static ssize_t aw20036_single_brightness_store(struct device *dev,
 	unsigned int databuf[2] = { 0, 0 };
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw20036 *aw20036 = container_of(led_cdev, struct aw20036, cdev);
+	int ret;
 
+	if (sscanf(buf, "%u %u", &databuf[0], &databuf[1]) != 2)
+		return -EINVAL;
+	if (databuf[0] > 35 || databuf[1] > 255)
+		return -ERANGE;
+
+	mutex_lock(&aw20036->cfg_lock);
 	aw20036_hw_reinit(aw20036);
+	ret = aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
+	if (!ret)
+		ret = aw20036_i2c_write(aw20036, databuf[0], databuf[1]);
+	mutex_unlock(&aw20036->cfg_lock);
+	return ret < 0 ? ret : (ssize_t)len;
+}
 
-	if (sscanf(buf, "%d %d", &databuf[0], &databuf[1]) == 2) {
-		aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
-		aw20036_i2c_write(aw20036, databuf[0], databuf[1]);
-	}
-	return len;
+static void aw20036_wake_get(struct aw20036 *aw20036)
+{
+	lockdep_assert_held(&aw20036->cfg_lock);
+	if (aw20036->wake_users++ == 0)
+		pm_stay_awake(aw20036->dev);
+}
+
+static void aw20036_wake_put(struct aw20036 *aw20036)
+{
+	lockdep_assert_held(&aw20036->cfg_lock);
+	if (--aw20036->wake_users == 0)
+		pm_relax(aw20036->dev);
+}
+
+static int aw20036_write_page2(struct aw20036 *aw20036, size_t first_len,
+			      unsigned char *first, unsigned char *second)
+{
+	int ret;
+
+	lockdep_assert_held(&aw20036->cfg_lock);
+	ret = aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
+	if (ret < 0)
+		return ret;
+	ret = aw20036_i2c_write_block(aw20036, 0x00, first_len, first);
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+	if (!second)
+		return 0;
+	ret = aw20036_i2c_write_block(aw20036, 0x0e, 22, second);
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+	return 0;
+}
+
+static int aw20036_stream_frame(struct aw20036 *aw20036, unsigned char *first,
+				unsigned char *second)
+{
+	int ret;
+
+	mutex_lock(&aw20036->cfg_lock);
+	ret = aw20036_write_page2(aw20036, 13, first, second);
+	mutex_unlock(&aw20036->cfg_lock);
+	return ret;
 }
 
 static ssize_t aw20036_all_white_brightness_store(struct device *dev,
@@ -1052,16 +1127,15 @@ static ssize_t aw20036_all_white_brightness_store(struct device *dev,
 		return -ERANGE;
 	pr_info("%s: %d\n", __func__, val);
 
+	mutex_lock(&aw20036->cfg_lock);
 	aw20036_hw_reinit(aw20036);
 
 	for (i = 0; i < 13; i ++) {data_1[i] = val;}
 	for (i = 0; i < 22; i ++) {data_2[i] = val;}
 
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
-	aw20036_i2c_write_block(aw20036, 0x00, 13, data_1); /*led(0-12)*/
-	aw20036_i2c_write_block(aw20036, 0x0E, 22, data_2); /*led(14-35)*/
-
-	return len;
+	ret = aw20036_write_page2(aw20036, sizeof(data_1), data_1, data_2);
+	mutex_unlock(&aw20036->cfg_lock);
+	return ret ? ret : (ssize_t)len;
 }
 
 //for runin
@@ -1083,6 +1157,7 @@ static ssize_t aw20036_all_brightness_store(struct device *dev,
 		return -ERANGE;
 	pr_info("%s: %d\n", __func__, val);
 
+	mutex_lock(&aw20036->cfg_lock);
 	aw20036_hw_reinit(aw20036);
 
 #ifdef POWER_SAVE_MODE
@@ -1101,9 +1176,9 @@ static ssize_t aw20036_all_brightness_store(struct device *dev,
 	for (i = 0; i < 36; i ++) {data[i] = val;}
 
 	/*Set pag 2 PAD0-PAD35 */
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
-	aw20036_i2c_write_block(aw20036, 0x00, 36, data);
-	return len;
+	ret = aw20036_write_page2(aw20036, sizeof(data), data, NULL);
+	mutex_unlock(&aw20036->cfg_lock);
+	return ret ? ret : (ssize_t)len;
 }
 
 static int aw20036_parse_frame(const char *buf, size_t len,
@@ -1145,7 +1220,7 @@ static ssize_t aw20036_frame_brightness_store(struct device *dev,
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw20036 *aw20036 = container_of(led_cdev, struct aw20036, cdev);
 	unsigned int frame_brightness[33];
-	int frame_num =0;
+	int frame_num, ret;
 	unsigned int i, num;
 	unsigned char brightness_1[13] = {0};
 	unsigned char brightness_2[22] = {0};
@@ -1156,9 +1231,6 @@ static ssize_t aw20036_frame_brightness_store(struct device *dev,
 		return frame_num;
 
 	pr_info("%s\n", __func__);
-	pm_stay_awake(aw20036->dev);
-	aw20036_hw_reinit(aw20036);
-
 	if(frame_num ==5){
 		//int led0[2] = {12,0};
 		//int led1= 24;
@@ -1233,12 +1305,14 @@ static ssize_t aw20036_frame_brightness_store(struct device *dev,
 			};
 		}
 	}
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
-	aw20036_i2c_write_block(aw20036, 0x00, 13, brightness_1); /*led(0-12)*/
-	aw20036_i2c_write_block(aw20036, 0x0E, 22, brightness_2); /*led(14-35)*/
-	pm_relax(aw20036->dev);
+	mutex_lock(&aw20036->cfg_lock);
+	aw20036_wake_get(aw20036);
+	aw20036_hw_reinit(aw20036);
+	ret = aw20036_write_page2(aw20036, sizeof(brightness_1), brightness_1, brightness_2);
+	aw20036_wake_put(aw20036);
+	mutex_unlock(&aw20036->cfg_lock);
 
-	return len;
+	return ret ? ret : (ssize_t)len;
 }
 
 static ssize_t aw20036_operating_mode_show(struct device *dev,
@@ -1264,6 +1338,7 @@ static ssize_t aw20036_operating_mode_store(struct device *dev,
 		return ret;
 	if (val > 2)
 		return -ERANGE;
+	guard(mutex)(&aw20036->cfg_lock);
 	pr_info("%s: var %d mode %d\n", __func__, val, aw20036->operating_mode);
 
 	if(val ==1){/*active*/
@@ -1334,6 +1409,7 @@ static ssize_t aw20036_hwid_store(struct device *dev,
 
 	int ret;
 
+	guard(mutex)(&aw20036->cfg_lock);
 	ret = aw20036_copy_id(hw_ver, sizeof(hw_ver), buf, len);
 	if (ret)
 		return ret;
@@ -1377,6 +1453,7 @@ static ssize_t aw20036_dev_color_store(struct device *dev,
 
 	int ret;
 
+	guard(mutex)(&aw20036->cfg_lock);
 	ret = aw20036_copy_id(dev_color, sizeof(dev_color), buf, len);
 	if (ret)
 		return ret;
@@ -1418,6 +1495,7 @@ static ssize_t aw20036_factory_test_store(struct device *dev,
 
 	pr_info("%s enter\n", __func__);
 
+	guard(mutex)(&aw20036->cfg_lock);
 	aw20036_hw_reinit(aw20036);
 
 	if (sscanf(buf, "%d %d %d %d %d",
@@ -1515,7 +1593,7 @@ static ssize_t aw20036_factory_test_store(struct device *dev,
 	}
 }
 
- static ssize_t aw20036_vip_notification_store(struct device *dev,
+static ssize_t aw20036_vip_notification_store(struct device *dev,
 					      struct device_attribute *attr,
 					      const char *buf, size_t len)
 {
@@ -1523,32 +1601,39 @@ static ssize_t aw20036_factory_test_store(struct device *dev,
 	struct aw20036 *aw20036 = container_of(led_cdev, struct aw20036, cdev);
 	int state, id;
 
-	pr_info("%s\n", __func__);
+	int ret;
 
-	aw20036_hw_reinit(aw20036);
+	if (sscanf(buf, "%d %d", &state, &id) != 2 ||
+	    (state != 0 && state != 1))
+		return len;
+	if (!aw20036->leds_workqueue)
+		return -ENODEV;
 
-	if (sscanf(buf, "%d %d", &state, &id) == 2){
-		pr_info("%s state:%d, id:%d\n", __func__, state, id);
-		if(aw20036->vip_notification != state){
-			if(state == 1){
-				atomic_set(&aw20036->breath_config, 0);
-				aw20036->vip_notification_id = id;
-				queue_work(aw20036->leds_workqueue, &aw20036->vip_notification_work);
-				aw20036->vip_notification = 1;
-			}else if(state == 0){
-				aw20036->vip_notification = 0;
-				if(atomic_read(&aw20036->breath_config) ==0){
-					pr_info("%s breath_config 0\n", __func__);
-					wait_for_completion(&aw20036->completion);
-				}
-				aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
-				aw20036_i2c_write(aw20036, REG_PATE, 0x00); //set pattern disable
-				aw20036_i2c_write(aw20036, REG_PATGO, 0x00); //set run disable
-				aw20036_i2c_write_bits(aw20036, REG_GCCR, BIT_ALLON_MASK, BIT_GCR_ALLON_ENABLE);
-				pr_info("%s state:%d end\n", __func__, state);
-			}
-		}
+	guard(mutex)(&aw20036->vip_lock);
+	if (READ_ONCE(aw20036->vip_notification) == state)
+		return len;
+
+	if (!state) {
+		WRITE_ONCE(aw20036->vip_notification, 0);
+		/* The worker needs cfg_lock before it can finish. */
+		cancel_work_sync(&aw20036->vip_notification_work);
 	}
+
+	guard(mutex)(&aw20036->cfg_lock);
+	aw20036_hw_reinit(aw20036);
+	if (state) {
+		aw20036->vip_notification_id = id;
+		WRITE_ONCE(aw20036->vip_notification, 1);
+		queue_work(aw20036->leds_workqueue, &aw20036->vip_notification_work);
+		return len;
+	}
+
+	ret = aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
+	if (ret < 0)
+		return ret;
+	aw20036_i2c_write(aw20036, REG_PATE, 0x00);
+	aw20036_i2c_write(aw20036, REG_PATGO, 0x00);
+	aw20036_i2c_write_bits(aw20036, REG_GCCR, BIT_ALLON_MASK, BIT_GCR_ALLON_ENABLE);
 	return len;
 }
 
@@ -1725,7 +1810,9 @@ static int aw20036_init_led_cdev(struct aw20036 *aw20036,
 			goto free_pdata;
 		}
 	}
-	aw20036_led_init(aw20036);
+	scoped_guard(mutex, &aw20036->cfg_lock) {
+		aw20036_led_init(aw20036);
+	}
 #ifdef POWER_SAVE_MODE
 	aw20036->operating_mode =2;
 #else
@@ -1760,7 +1847,7 @@ static void aw20036_vip_notification_work(struct work_struct *work)
 {
 	struct aw20036 *aw20036 = container_of(work, struct aw20036,
 			vip_notification_work);
-	int i =0;
+	int i;
 	unsigned char allON[6] = {0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F};
 	/*T1, T2, T3, T4, maxbrihtness, minbrightness, ledon0, ledon1, ledon2, ledon3, ledon4, ledon5*/
 	unsigned char pat0_0[12] = {3, 5, 3, 12, 255, 0, 0, 0, 1, 0, 0, 0};
@@ -1769,57 +1856,46 @@ static void aw20036_vip_notification_work(struct work_struct *work)
 	struct aw20036_breath_group breath_effect[]= {
 		{pat0_0, pat1_0, pat2_0}
 	};
-	pr_info("%s\n", __func__);
+	const struct aw20036_breath_group *effect;
 
-	pm_stay_awake(aw20036->dev);
-	if(aw20036->vip_notification_id > (sizeof(breath_effect)/sizeof(breath_effect[0])-1)){
-		pr_info("%s not support this vip notification", __func__);
-		if(aw20036->vip_notification == 0){
-			complete(&aw20036->completion);
-		}else{
-			atomic_set(&aw20036->breath_config, 1);
-			pr_info("%s end", __func__);
-		}
-		goto end;
-	}
+	if (aw20036->vip_notification_id >= ARRAY_SIZE(breath_effect) ||
+	    !READ_ONCE(aw20036->vip_notification))
+		return;
+	effect = &breath_effect[aw20036->vip_notification_id];
 	if(strncmp(hw_ver, "T0", 2) == 0){
 		pat2_0[6] = 2;
 		pat2_0[10] = 0;
 	}
-	//step b
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
-	aw20036_i2c_write_bits(aw20036, REG_GCCR, BIT_ALLON_MASK, BIT_GCR_ALLON_DISABLE);//close all
-	aw20036_i2c_write_block(aw20036, REG_LEDON0, 6, allON);
+	mutex_lock(&aw20036->cfg_lock);
+	aw20036_wake_get(aw20036);
+	if (!aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0)) {
+		aw20036_i2c_write_bits(aw20036, REG_GCCR, BIT_ALLON_MASK,
+				       BIT_GCR_ALLON_DISABLE);
+		aw20036_i2c_write_block(aw20036, REG_LEDON0, sizeof(allON), allON);
+		aw20036_breath_pattern_0(aw20036, effect->pat0);
+	}
+	mutex_unlock(&aw20036->cfg_lock);
 
-	if(aw20036->vip_notification == 0){
-		complete(&aw20036->completion);
-		goto end;
-	}
-	aw20036_breath_pattern_0(aw20036, breath_effect[aw20036->vip_notification_id].pat0);
-	for(i = 0; i< 500 ; i++){
-		if(aw20036->vip_notification == 0){
-			complete(&aw20036->completion);
+	for (i = 0; i < 500; i++) {
+		if (!READ_ONCE(aw20036->vip_notification))
 			goto end;
-		}
 		usleep_range(2000, 2000);
 	}
-	aw20036_breath_pattern_1(aw20036,  breath_effect[aw20036->vip_notification_id].pat1);
-	for(i = 0; i < 500 ; i++){
-		if(aw20036->vip_notification == 0){
-			complete(&aw20036->completion);
+	scoped_guard(mutex, &aw20036->cfg_lock) {
+		aw20036_breath_pattern_1(aw20036, effect->pat1);
+	}
+	for (i = 0; i < 500; i++) {
+		if (!READ_ONCE(aw20036->vip_notification))
 			goto end;
-		}
 		usleep_range(2000, 2000);
 	}
-	aw20036_breath_pattern_2(aw20036,  breath_effect[aw20036->vip_notification_id].pat2);
-	if(aw20036->vip_notification == 0){
-		complete(&aw20036->completion);
-	}else{
-		atomic_set(&aw20036->breath_config, 1);
-		pr_info("%s complete ", __func__);
+	scoped_guard(mutex, &aw20036->cfg_lock) {
+		aw20036_breath_pattern_2(aw20036, effect->pat2);
 	}
 end:
-	pm_relax(aw20036->dev);
+	mutex_lock(&aw20036->cfg_lock);
+	aw20036_wake_put(aw20036);
+	mutex_unlock(&aw20036->cfg_lock);
 }
 
 static void aw20036_clean_buf(struct aw20036 * aw20036, int status)
@@ -1850,7 +1926,9 @@ static void aw20036_leds_effect_work(struct work_struct *work)
 
 	pr_info("%s\n", __func__);
 
-	pm_stay_awake(aw20036->dev);
+	scoped_guard(mutex, &aw20036->cfg_lock) {
+		aw20036_wake_get(aw20036);
+	}
 	aw20036->curr_buf = aw20036->start_buf;
 	do {
 		if(aw20036->curr_buf->status == MMAP_BUF_DATA_VALID) {
@@ -1896,9 +1974,8 @@ static void aw20036_leds_effect_work(struct work_struct *work)
 						pr_info("%s break 1-0\n", __func__);
 						break;
 					}
-					aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
-					aw20036_i2c_write_block(aw20036, 0x00, 13, brightness_1); /*led(0-12)*/
-					aw20036_i2c_write_block(aw20036, 0x0E, 22, brightness_2); /*led(14-35)*/
+					if (aw20036_stream_frame(aw20036, brightness_1, brightness_2))
+						goto stop;
 					if(aw20036->stream_mode ==0){
 						pr_info("%s break 1-1\n", __func__);
 						break;
@@ -1936,9 +2013,8 @@ static void aw20036_leds_effect_work(struct work_struct *work)
 						pr_info("%s break 2-0\n", __func__);
 						break;
 					}
-					aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
-					aw20036_i2c_write_block(aw20036, 0x00, 13, brightness_1); /*led(0-12)*/
-					aw20036_i2c_write_block(aw20036, 0x0E, 22, brightness_2); /*led(14-35)*/
+					if (aw20036_stream_frame(aw20036, brightness_1, brightness_2))
+						goto stop;
 					if(aw20036->stream_mode ==0){
 						pr_info("%s break 2-1\n", __func__);
 						break;
@@ -1980,18 +2056,20 @@ static void aw20036_leds_effect_work(struct work_struct *work)
 		}
 	} while( retry++ < 30);
 
+stop:
 	memset(brightness_1, 0, 13);
 	memset(brightness_2, 0, 22);
-	aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE2);
-	aw20036_i2c_write_block(aw20036, 0x00, 13, brightness_1); /*led(0-12)*/
-	aw20036_i2c_write_block(aw20036, 0x0E, 22, brightness_2); /*led(14-35)*/
+	if (aw20036_stream_frame(aw20036, brightness_1, brightness_2))
+		dev_warn_ratelimited(aw20036->dev, "failed to clear Glyph stream\n");
 
 	ev_happen = 1;
 	ev_code = '1';
 	pr_info("%s ev_happen:%d ev_code:%c\n",__func__,ev_happen, ev_code);
 	wake_up_interruptible(&aw20036_waitq);
 	aw20036_clean_buf(aw20036, MMAP_BUF_DATA_FINISHED);
-	pm_relax(aw20036->dev);
+	mutex_lock(&aw20036->cfg_lock);
+	aw20036_wake_put(aw20036);
+	mutex_unlock(&aw20036->cfg_lock);
 }
 
 static int justOpenOnce = 0;
@@ -2114,14 +2192,35 @@ static unsigned int aw20036_poll(struct file *file, poll_table *wait)
 	return mask;
 }
 
+static int aw20036_set_frequency(struct aw20036 *aw20036, unsigned char mode)
+{
+	unsigned char settings[][4] = {
+		{ 0xff, 0x04, 0x58, 0x03 }, /* Residual image workaround */
+		{ 0xa6, 0x00, 0xa6, 0x00 }, /* Camera fill light */
+	};
+	int ret;
+
+	if (mode >= ARRAY_SIZE(settings))
+		return 0;
+
+	mutex_lock(&aw20036->cfg_lock);
+	ret = aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
+	if (!ret) {
+		ret = aw20036_i2c_write_block(aw20036, 0x83,
+					      sizeof(settings[mode]), settings[mode]);
+		if (ret >= 0)
+			ret = ret == 1 ? 0 : -EIO;
+	}
+	mutex_unlock(&aw20036->cfg_lock);
+	return ret;
+}
+
 static long aw20036_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct aw20036 *aw20036 = g_aw20036;
 
 	void __user *argp = (void __user *)arg;
 	unsigned char buf;
-	unsigned char data0[4] = {0xFF, 0x04, 0x58, 0x03};/*init for residual image problem*/
-	unsigned char data1[4] = {0xA6, 0x00, 0xA6, 0x00};/*camera fill-in light*/
 
 	switch(cmd){
 		case LED_STRIPS_STREAM_MODE:
@@ -2151,13 +2250,7 @@ static long aw20036_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
 				return -EFAULT;
 			}
 			pr_info("%s %d \n", __func__, buf);
-			aw20036_reg_page_cfg(aw20036, AW20036_REG_PAGE0);
-			if(buf == 0){
-				aw20036_i2c_write_block(aw20036, 0x83, 4, data0);
-			}else if(buf == 1){
-				aw20036_i2c_write_block(aw20036, 0x83, 4, data1);
-			}
-			break;
+			return aw20036_set_frequency(aw20036, buf);
 		default:
 			pr_info("%s:No match Mode.\n", __func__);
 			break;
@@ -2213,6 +2306,9 @@ static int aw20036_i2c_probe(struct i2c_client *i2c)
 	i2c_set_clientdata(i2c, aw20036);
 
 	mutex_init(&aw20036->cfg_lock);
+	mutex_init(&aw20036->vip_lock);
+	INIT_WORK(&aw20036->vip_notification_work, aw20036_vip_notification_work);
+	INIT_WORK(&aw20036->leds_effect_work, aw20036_leds_effect_work);
 
 	/* aw20036 rst & int */
 	if (np) {
@@ -2316,15 +2412,8 @@ static int aw20036_i2c_probe(struct i2c_client *i2c)
 
 	pr_info("%s leds_workqueue\n", __func__);
 	aw20036->leds_workqueue = create_singlethread_workqueue("leds_wq");
-	if (!aw20036->leds_workqueue) {
-			dev_err(&i2c->dev, "%s create leds workqueue fail\n", __func__);
-	}else{
-		pr_info("%s creat work\n", __func__);
-		INIT_WORK(&aw20036->vip_notification_work, aw20036_vip_notification_work);
-		INIT_WORK(&aw20036->leds_effect_work, aw20036_leds_effect_work);
-	}
-
-	init_completion(&aw20036->completion);
+	if (!aw20036->leds_workqueue)
+		dev_err(&i2c->dev, "%s create leds workqueue fail\n", __func__);
 
 	ret = misc_register(&led_strips_dev);
 	if (ret) {
@@ -2378,9 +2467,13 @@ static int aw20036_i2c_remove(struct i2c_client *i2c)
 static int aw20036_suspend(struct device *dev)
 {
 	struct aw20036 *aw20036 = dev_get_drvdata(dev);
-	pr_info("%s vip %d fact %d always %d (%d)\n", __func__, aw20036->vip_notification,
+	unsigned int vip;
+
+	guard(mutex)(&aw20036->cfg_lock);
+	vip = READ_ONCE(aw20036->vip_notification);
+	pr_info("%s vip %d fact %d always %d (%d)\n", __func__, vip,
 		aw20036->factory_test, aw20036->always_on, aw20036->suspend);
-	if((aw20036->vip_notification !=1) && (aw20036->factory_test !=1) && (aw20036->always_on !=1)){
+	if((vip !=1) && (aw20036->factory_test !=1) && (aw20036->always_on !=1)){
 		pr_info("%s goto suspend\n", __func__);
 		atomic_set(&aw20036->hw_init, 1);
 		aw20036_hw_off(aw20036);
@@ -2392,6 +2485,8 @@ static int aw20036_suspend(struct device *dev)
 static int aw20036_resume(struct device *dev)
 {
 	struct aw20036 *aw20036 = dev_get_drvdata(dev);
+
+	guard(mutex)(&aw20036->cfg_lock);
 	pr_info("%s (%d)\n", __func__, aw20036->suspend);
 	if(aw20036->suspend == 1){
 		pr_info("%s is suspend\n", __func__);
