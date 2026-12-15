@@ -1,4 +1,20 @@
-# Nothing Phone (2), Android 17 and Linux 6.18.60
+# Nothing Phone (2) — Android 17 / Linux 6.18.66 modules
+
+[Szmazwidi](https://github.com/Szmazwidi) maintains and co-develops the Pong
+port with OpenAI Codex. Szmazwidi provided the integration baseline, operated
+the test phone and checked display and USB behaviour across boots and cable
+changes. This continues the [Pong contributor record](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/blob/f92956bf791a9cf12b7eae7e062fdbe9b46e3863/docs/pong-6.18.63-attribution.md).
+
+Joint work on this line covers local integration and qualification of the
+[panel changes](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/df2990ee6b)
+and the [V4 USB patch](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/58eb98dd3723f58ea670f1d0cbe91d4a9ddafe47)
+with the [Pong NXP adaptation](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/83460d1fc0293bd809459790c0035000b652886b).
+The settling delay and read retry draw on [nobodyknowsmyname's SM8450 work](https://github.com/MagicNeko-NEXT/android_kernel_oneplus_sm8450/commit/67e436e77e3e20d3a8f87986253adbd919209090).
+The combined driver completed 30 observed resume sequences and ADB returned
+after reconnection. Initial USB addressing needed a retry. The panel blackout
+remains open. The older build instructions below describe the CLG43 snapshot.
+
+## Nothing Phone (2), Android 17 and Linux 6.18.60
 
 This source candidate selects **293 modules**, comprising 209 vendor modules
 and 84 GKI modules, with 100 modules in the first-stage vendor ramdisk.
