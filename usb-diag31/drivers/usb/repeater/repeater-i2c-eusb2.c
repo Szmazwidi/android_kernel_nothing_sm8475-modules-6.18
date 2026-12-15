@@ -122,15 +122,25 @@ static int eusb2_i2c_write_reg(struct eusb2_repeater *er, u8 reg, u8 val)
 	return 0;
 }
 
-static void eusb2_repeater_update_seq(struct eusb2_repeater *er, u32 *seq, u8 cnt)
+static int eusb2_repeater_update_seq(struct eusb2_repeater *er, u32 *seq, u8 cnt)
 {
-	int i;
+	int i, ret;
+
+	if (cnt % 2)
+		return -EINVAL;
+	/* Validate the entire sequence before issuing any writes. */
+	for (i = 0; i < cnt; i++)
+		if (seq[i] > 0xff)
+			return -EINVAL;
 
 	dev_dbg(er->ur.dev, "param override seq count:%d\n", cnt);
-	for (i = 0; i < cnt; i = i+2) {
+	for (i = 0; i < cnt; i += 2) {
 		dev_dbg(er->ur.dev, "write 0x%02x to 0x%02x\n", seq[i], seq[i+1]);
-		eusb2_i2c_write_reg(er, seq[i+1], seq[i]);
+		ret = eusb2_i2c_write_reg(er, seq[i+1], seq[i]);
+		if (ret)
+			return ret;
 	}
+	return 0;
 }
 
 static int eusb2_repeater_power(struct eusb2_repeater *er, bool on)
@@ -174,16 +184,21 @@ static int eusb2_repeater_init(struct usb_repeater *ur)
 			container_of(ur, struct eusb2_repeater, ur);
 	const struct i2c_repeater_chip *chip = er->chip;
 	u8 reg_val;
+	int ret;
 
 	switch (chip->repeater_type) {
 	case TI_REPEATER:
-		eusb2_i2c_read_reg(er, REV_ID, &reg_val);
+		ret = eusb2_i2c_read_reg(er, REV_ID, &reg_val);
+		if (ret)
+			return ret;
 		/* If the repeater revision is B1 disable auto-resume WA */
 		if (reg_val == 0x03)
 			ur->flags |= UR_AUTO_RESUME_SUPPORTED;
 		break;
 	case NXP_REPEATER:
-		eusb2_i2c_read_reg(er, REVISION_ID, &reg_val);
+		ret = eusb2_i2c_read_reg(er, REVISION_ID, &reg_val);
+		if (ret)
+			return ret;
 		break;
 	default:
 		dev_err(er->ur.dev, "Invalid repeater\n");
@@ -193,9 +208,12 @@ static int eusb2_repeater_init(struct usb_repeater *ur)
 	dev_dbg(er->ur.dev, "eUSB2 repeater version = 0x%x ur->flags:0x%x\n", reg_val, ur->flags);
 
 	/* override init sequence using devicetree based values */
-	if (er->param_override_seq_cnt)
-		eusb2_repeater_update_seq(er, er->param_override_seq,
+	if (er->param_override_seq_cnt) {
+		ret = eusb2_repeater_update_seq(er, er->param_override_seq,
 					er->param_override_seq_cnt);
+		if (ret)
+			return ret;
+	}
 
 	dev_dbg(er->ur.dev, "eUSB2 repeater init\n");
 
@@ -303,7 +321,7 @@ static int eusb2_repeater_i2c_probe_real(struct i2c_client *client)
 	num_elem = of_property_count_elems_of_size(dev->of_node, "qcom,param-override-seq",
 				sizeof(*er->param_override_seq));
 	if (num_elem > 0) {
-		if (num_elem % 2)
+		if (num_elem > 0xff || num_elem % 2)
 			return dev_err_probe(dev, -EINVAL, "invalid param_override_seq_len\n");
 
 		er->param_override_seq_cnt = num_elem;
