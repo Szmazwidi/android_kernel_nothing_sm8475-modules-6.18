@@ -4,6 +4,7 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/gpio/consumer.h>
@@ -196,7 +197,13 @@ static int eusb2_repeater_init(struct usb_repeater *ur)
 			ur->flags |= UR_AUTO_RESUME_SUPPORTED;
 		break;
 	case NXP_REPEATER:
+		/* The NXP register interface can still NACK just after reset. */
+		usleep_range(2000, 5000);
 		ret = eusb2_i2c_read_reg(er, REVISION_ID, &reg_val);
+		if (ret == -ENOTCONN) {
+			usleep_range(5000, 10000);
+			ret = eusb2_i2c_read_reg(er, REVISION_ID, &reg_val);
+		}
 		if (ret)
 			return ret;
 		break;
