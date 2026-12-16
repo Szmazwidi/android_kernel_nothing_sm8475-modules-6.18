@@ -1,5 +1,24 @@
 # Nothing Phone (2), Android 17 and Linux 6.18.60
 
+## Pong R2 kernel module integration
+
+[Szmazwidi](https://github.com/Szmazwidi) co-develops and maintains the
+Nothing Phone (2) port with OpenAI Codex.
+
+The joint work covers selecting and integrating the Pong module changes
+for Android 17 / Linux 6.18.64, including display, touch, USB and Glyph.
+The R2 device manifest pins this source revision. Original patches and
+driver contributions retain their respective authors and licenses.
+
+Source revisions for this work include
+[a93e08a63](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/a93e08a633ab1052604f1f3036394601d0f86889),
+[15f2886e9](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/15f2886e9a19071ffeb2e66dc41b764ea040184d),
+[df2990ee6](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/df2990ee6b72bcdc7ba5592291c7217e2dbb8ae4),
+[cbb7f3ab6](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/cbb7f3ab66a8aa96b7cdcff63632aec4559f39c9),
+[8abea91ab](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/8abea91ab40dfdd454626b09681589e574b043b8).
+
+## Earlier build notes
+
 This source candidate selects **293 modules**, comprising 209 vendor modules
 and 84 GKI modules, with 100 modules in the first-stage vendor ramdisk.
 It contains the CLG43 source cohort. OTG/UCSI and FSA4480 development remains
