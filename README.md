@@ -1,5 +1,20 @@
 # Nothing Phone (2), Android 17 and Linux 6.18.60
 
+## Pong Glyph integration and hardware tests
+
+[Szmazwidi](https://github.com/Szmazwidi) co-develops and maintains the
+Nothing Phone (2) port with OpenAI Codex.
+
+Szmazwidi confirmed the LED zones, brightness, animations and notifications
+on the Phone (2). The SDK test sent 33 channel commands. The local
+integration builds on [Omkar Chandorkar’s AOSPA brightness locking change](https://github.com/AOSPA/android_kernel_nothing_sm8475/commit/b822bf776835a53fa03b2d240c43fd01de2460d3).
+The upstream change retains its original author and license.
+
+See source revision
+[976ccaa08](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/976ccaa084ccb8d66f450712fd567d002abee925).
+
+## Earlier build notes
+
 This source candidate selects **293 modules**, comprising 209 vendor modules
 and 84 GKI modules, with 100 modules in the first-stage vendor ramdisk.
 It contains the CLG43 source cohort. OTG/UCSI and FSA4480 development remains
