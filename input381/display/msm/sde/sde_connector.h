@@ -1379,7 +1379,15 @@ bool sde_connector_is_line_insertion_supported(struct sde_connector *sde_conn);
 
 ssize_t nt_tx_cmd(struct sde_connector *c_conn, const char *buf, size_t count);
 ssize_t nt_rx_cmd(struct sde_connector *c_conn, const char *buf, size_t count);
+ssize_t nt_rx_cmd_exact(struct sde_connector *c_conn, const char *buf,
+                size_t count, u8 *response, size_t expected);
 
+int nt_sfm_pack_cmds(const char * const *cmds, const size_t *lengths,
+		size_t count, u8 *wire, size_t capacity);
+int nt_sfm_tx_cmds(struct sde_connector *c_conn, const char * const *cmds,
+		const size_t *lengths, size_t count, int index);
+int nt_sfm_readback(struct sde_connector *c_conn, const char * const *cmds,
+		const size_t *lengths, u8 *reg2f, u8 reg6d[2]);
 int set_refresh_rate(struct sde_connector *sde_conn, int index);
 int get_refresh_rate(struct sde_connector *sde_conn);
 

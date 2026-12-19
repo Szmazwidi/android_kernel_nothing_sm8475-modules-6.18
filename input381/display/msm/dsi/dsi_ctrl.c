@@ -368,9 +368,9 @@ dsi_ctrl_get_aspace(struct dsi_ctrl *dsi_ctrl,
 	return msm_gem_smmu_address_space_get(dsi_ctrl->drm_dev, domain);
 }
 
-static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
+static int dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
 {
-	int ret = 0;
+	int ret = 0, rc = 0;
 	u32 status;
 	u32 mask = DSI_CMD_MODE_DMA_DONE;
 	struct dsi_ctrl_hw_ops dsi_hw_ops;
@@ -394,12 +394,13 @@ static void dsi_ctrl_dma_cmd_wait_for_done(struct dsi_ctrl *dsi_ctrl)
 			SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_ERROR);
 			DSI_CTRL_ERR(dsi_ctrl,
 					"Command transfer failed\n");
+			rc = -ETIMEDOUT;
 		}
 		dsi_ctrl_disable_status_interrupt(dsi_ctrl,
 					DSI_SINT_CMD_MODE_DMA_DONE);
 	}
 	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_EXIT);
-
+	return rc;
 }
 
 /**
@@ -427,9 +428,9 @@ static void dsi_ctrl_clear_dma_status(struct dsi_ctrl *dsi_ctrl)
 
 }
 
-static void dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
+static int dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
 {
-	int rc = 0;
+	int rc = 0, result = 0;
 	struct dsi_ctrl_hw_ops dsi_hw_ops = dsi_ctrl->hw.ops;
 	struct dsi_clk_ctrl_info clk_info;
 	u32 mask = BIT(DSI_FIFO_OVERFLOW);
@@ -444,7 +445,7 @@ static void dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
 		dsi_ctrl_clear_dma_status(dsi_ctrl);
 	} else if (!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_READ)) {
 		/* Wait for read command transfer to complete is done in dsi_message_rx. */
-		dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
+		result = dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
 	}
 
 	if (dsi_ctrl->hw.reset_trig_ctrl)
@@ -453,8 +454,11 @@ static void dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
 
 	/* Command engine disable, unmask overflow, remove vote on clocks and gdsc */
 	rc = dsi_ctrl_set_cmd_engine_state(dsi_ctrl, DSI_CTRL_ENGINE_OFF, false);
-	if (rc)
+	if (rc) {
 		DSI_CTRL_ERR(dsi_ctrl, "failed to disable command engine\n");
+		if (!result)
+			result = rc < 0 ? rc : -EIO;
+	}
 
 	if (!(dsi_ctrl->pending_cmd_flags & DSI_CTRL_CMD_READ))
 		dsi_ctrl_mask_error_status_interrupts(dsi_ctrl, mask, false);
@@ -466,11 +470,16 @@ static void dsi_ctrl_post_cmd_transfer(struct dsi_ctrl *dsi_ctrl)
 	clk_info.clk_state = DSI_CLK_OFF;
 
 	rc = dsi_ctrl->clk_cb.dsi_clk_cb(dsi_ctrl->clk_cb.priv, clk_info);
-	if (rc)
+	if (rc) {
 		DSI_CTRL_ERR(dsi_ctrl, "failed to disable clocks\n");
+		if (!result)
+			result = rc < 0 ? rc : -EIO;
+	}
 
-	(void)pm_runtime_put_sync(dsi_ctrl->drm_dev->dev);
-
+	rc = pm_runtime_put_sync(dsi_ctrl->drm_dev->dev);
+	if (rc < 0 && !result)
+		result = rc;
+	return result;
 }
 
 static void dsi_ctrl_post_cmd_transfer_work(struct work_struct *work)
@@ -1702,7 +1711,8 @@ static int dsi_parse_long_read_resp(const struct mipi_dsi_msg *msg,
 
 static int dsi_message_rx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_desc)
 {
-	int rc = 0;
+	int rc = 0, wait_rc;
+	bool strict;
 	u32 rd_pkt_size, total_read_len, hw_read_cnt;
 	u32 current_read_len = 0, total_bytes_read = 0;
 	bool short_resp = false;
@@ -1722,6 +1732,9 @@ static int dsi_message_rx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
 
 	msg = &cmd_desc->msg;
 	rlen = msg->rx_len;
+	strict = !!(cmd_desc->ctrl_flags & DSI_CTRL_CMD_STRICT_COMPLETION);
+	if (strict && (!msg->rx_buf || (rlen != 1 && rlen != 2)))
+		return -EINVAL;
 	if (msg->rx_len <= 2) {
 		short_resp = true;
 		rd_pkt_size = msg->rx_len;
@@ -1776,7 +1789,11 @@ static int dsi_message_rx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
 		}
 
 		/* Wait for read command transfer success */
-		dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
+		wait_rc = dsi_ctrl_dma_cmd_wait_for_done(dsi_ctrl);
+		if (strict && wait_rc) {
+			rc = wait_rc;
+			goto error;
+		}
 
 		/*
 		 * wait before reading rdbk_data register, if any delay is
@@ -1790,8 +1807,11 @@ static int dsi_message_rx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
 					buff, total_bytes_read,
 					total_read_len, rd_pkt_size,
 					&hw_read_cnt);
-		if (!dlen)
+		if (!dlen || (strict && (dlen != 4 || hw_read_cnt != 4))) {
+			if (strict)
+				rc = -EIO;
 			goto error;
+		}
 
 		if (short_resp)
 			break;
@@ -1826,6 +1846,26 @@ static int dsi_message_rx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
 
 	/* parse the data read from panel */
 	cmd = buff[header_offset];
+	if (msg->type == MIPI_DSI_DCS_READ && msg->tx_len == 1 && msg->tx_buf &&
+	    *(const u8 *)msg->tx_buf == MIPI_DCS_GET_POWER_MODE && msg->rx_len == 1) {
+		/* The controller has already consumed the reply. Do not read it twice. */
+		if (cmd == MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE)
+			pr_info_once("PONG_DCS type=%#x bytes=%u dma=%d power=%#x\n",
+				     (u8)cmd, hw_read_cnt, wait_rc, buff[1]);
+		else
+			pr_info_once("PONG_DCS other=%#x bytes=%u dma=%d\n",
+				     (u8)cmd, hw_read_cnt, wait_rc);
+	}
+
+	if (strict && !((rlen == 1 &&
+			(cmd == MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_1BYTE ||
+			 cmd == MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE)) ||
+		(rlen == 2 &&
+			(cmd == MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_2BYTE ||
+			 cmd == MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE)))) {
+		rc = -EIO;
+		goto error;
+	}
 	switch (cmd) {
 	case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
 		DSI_CTRL_ERR(dsi_ctrl, "Rx ACK_ERROR 0x%x\n", cmd);
@@ -1849,6 +1889,10 @@ static int dsi_message_rx(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd_de
 	}
 
 error:
+	/* A strict request started with an empty DMA batch. Discard its
+	 * own staged max-return-size packet on failure, not another client. */
+	if (cmd_desc && (cmd_desc->ctrl_flags & DSI_CTRL_CMD_STRICT_COMPLETION) && rc < 0)
+		dsi_ctrl->cmd_len = 0;
 	kfree(buff);
 	return rc;
 }
@@ -3433,6 +3477,15 @@ int dsi_ctrl_transfer_prepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 	if (!dsi_ctrl)
 		return -EINVAL;
 
+	if (flags & DSI_CTRL_CMD_STRICT_COMPLETION) {
+		if (!(flags & DSI_CTRL_CMD_LAST_COMMAND) ||
+		    (flags & (DSI_CTRL_CMD_ASYNC_WAIT | DSI_CTRL_CMD_BROADCAST |
+			      DSI_CTRL_CMD_DEFER_TRIGGER)))
+			return -EOPNOTSUPP;
+		if (dsi_ctrl->cmd_len)
+			return -EBUSY;
+	}
+
 	if ((flags & DSI_CTRL_CMD_FETCH_MEMORY) && (dsi_ctrl->cmd_len != 0))
 		return rc;
 
@@ -3540,13 +3593,13 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd)
  * scheduled on the same thread or queued.
  *
  */
-void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
+int dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 {
 	if (!dsi_ctrl)
-		return;
+		return -EINVAL;
 
 	if (!(flags & DSI_CTRL_CMD_LAST_COMMAND))
-		return;
+		return 0;
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY, dsi_ctrl->cell_index, flags);
 
@@ -3557,8 +3610,9 @@ void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags)
 		queue_work(dsi_ctrl->post_cmd_tx_workq, &dsi_ctrl->post_cmd_tx_work);
 	} else {
 		dsi_ctrl->post_tx_queued = false;
-		dsi_ctrl_post_cmd_transfer(dsi_ctrl);
+		return dsi_ctrl_post_cmd_transfer(dsi_ctrl);
 	}
+	return 0;
 }
 
 /**

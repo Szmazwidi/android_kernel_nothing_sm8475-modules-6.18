@@ -317,6 +317,10 @@ struct dsi_panel {
 	struct dsi_panel_ops panel_ops;
 
 	struct dsi_display_refresh_rate_cmd_set nt_cmd_sets[DSI_CMD_SFM_MAX];
+	/* Protected by panel_lock; dirty includes an attempted partial sequence. */
+	bool sfm_full_enable_ok;
+	bool sfm_trial_ready;
+	bool sfm_trial_dirty;
 	struct brightness_alpha_pair *fod_dim_lut;
 	unsigned int fod_dim_lut_len;
 	u8 fod_dim_alpha;
@@ -460,6 +464,7 @@ void dsi_panel_destroy_cmd_packets(struct dsi_panel_cmd_set *set);
 
 void dsi_panel_dealloc_cmd_packets(struct dsi_panel_cmd_set *set);
 
+bool nt_is_panel_detected(const struct dsi_panel *panel);
 int nt_display_parse_switch_cmds(struct dsi_panel *panel);
 
 bool dsi_panel_get_fod_ui(struct dsi_panel *panel);

@@ -31,6 +31,26 @@
 
 #define MULTIPLE_CONN_DETECTED(x) (x > 1)
 
+/* Conservative module-wide gate: a queued commit also blocks Pong SFM.
+ * No additional lock in the DRM modeset/commit paths.
+ */
+static atomic_t msm_sfm_commits = ATOMIC_INIT(0);
+
+bool msm_sfm_commit_inflight(void)
+{
+	return atomic_read(&msm_sfm_commits) != 0;
+}
+
+static void msm_sfm_commit_begin(void)
+{
+	atomic_inc(&msm_sfm_commits);
+}
+
+static void msm_sfm_commit_end(void)
+{
+	atomic_dec(&msm_sfm_commits);
+}
+
 struct msm_commit {
 	struct drm_device *dev;
 	struct drm_atomic_state *state;
@@ -162,6 +182,7 @@ static void commit_destroy(struct msm_commit *c)
 	priv->pending_planes &= ~plane_mask;
 	wake_up_all_locked(&priv->pending_crtcs_event);
 	spin_unlock(&priv->pending_crtcs_event.lock);
+	msm_sfm_commit_end();
 
 	if (c->nonblock)
 		kfree(c);
@@ -891,6 +912,8 @@ retry:
 	if (ret)
 		goto err_free;
 
+	/* No fallible exits after this point; complete_commit owns the put. */
+	msm_sfm_commit_begin();
 	WARN_ON(drm_atomic_helper_swap_state(state, false) < 0);
 
 	/*
@@ -967,6 +990,11 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 
+	/* The generic helper tail has already swapped SW state; protect all
+	 * of its hardware phase. The custom msm_atomic_commit path above
+	 * registers earlier, before its own swap.
+	 */
+	msm_sfm_commit_begin();
 	kms->funcs->prepare_commit(kms, state);
 
 	drm_atomic_helper_commit_modeset_disables(dev, state);
@@ -990,4 +1018,5 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	drm_atomic_helper_commit_hw_done(state);
 
 	drm_atomic_helper_cleanup_planes(dev, state);
+	msm_sfm_commit_end();
 }

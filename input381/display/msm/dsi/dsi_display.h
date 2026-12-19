@@ -695,6 +695,13 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
 		void *display, const char *cmd_buffer,
 		u32 cmd_buf_len);
 
+/* Internal Nothing panel transaction, separate from generic debugfs batching. */
+int dsi_display_sfm_transfer(struct dsi_display *display,
+		const u8 *data, size_t length, int index);
+void dsi_display_sfm_before_commit(struct dsi_display *display);
+int dsi_display_sfm_readback(struct dsi_display *display, const u8 *wire,
+		size_t length, u8 *reg2f, u8 reg6d[2]);
+
 /**
  * dsi_display_cmd_receive() - receive response from the panel
  * @display:            Handle to display.
