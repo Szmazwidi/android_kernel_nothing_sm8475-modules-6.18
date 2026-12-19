@@ -279,7 +279,7 @@ static void pong_perf_mon_work(struct work_struct *work)
 			 p->hba->nutrs, p->hba->nortt, p->hba->host->can_queue, p->hba->host->cmd_per_lun,
 			 p->hba->host->host_tagset);
 		shost_for_each_device(sdev, p->hba->host)
-			sdev_printk(KERN_INFO, sdev, "CLG71 queue_depth=%d max_queue_depth=%d nr_requests=%lu\n",
+			sdev_printk(KERN_INFO, sdev, "CLG71 queue_depth=%d max_queue_depth=%d nr_requests=%u\n",
 				    sdev->queue_depth, sdev->max_queue_depth, sdev->request_queue->nr_requests);
 	}
 	if (n > pong_boost_hi) {
