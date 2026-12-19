@@ -1342,7 +1342,7 @@ static void swrm_cleanup_disabled_port_reqs(struct swr_master *master)
 
 		if (!(mport->ch_en)) {
 			mport->port_en = false;
-			master->port_en_mask &= ~i;
+			master->port_en_mask &= ~(1U << i);
 		}
 	}
 }
