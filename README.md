@@ -1,5 +1,7 @@
 # Nothing Phone (2) · 6.18.66 modules · LineageOS 24.0
 
+[Szmazwidi](https://github.com/Szmazwidi) and OpenAI Codex co-develop this port. See the [commit-by-commit credits](docs/PONG-AUTHORS.md).
+
 The tree now includes the 38 module file overrides recorded for the
 PANEL178 build, including the paired radio unwind, SoundWire port mask,
 Glyph R2, display inputs and the 6.18 API adaptations. It also contains
