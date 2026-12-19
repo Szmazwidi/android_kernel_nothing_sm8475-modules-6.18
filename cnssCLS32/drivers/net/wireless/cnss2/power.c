@@ -1129,6 +1129,7 @@ static int cnss_select_pinctrl_state(struct cnss_plat_data *plat_priv,
 			if (ret) {
 				cnss_pr_err("Failed to select wlan_en active state, err = %d\n",
 					    ret);
+				cnss_set_xo_clk_gpio_state(plat_priv, false);
 				goto out;
 			}
 
@@ -1223,7 +1224,9 @@ static int cnss_select_pinctrl_enable(struct cnss_plat_data *plat_priv)
 
 		if (wlan_en_state) {
 			cnss_pr_dbg("Reset WLAN_EN as BT got turned off during enable\n");
-			cnss_select_pinctrl_state(plat_priv, false);
+			ret = cnss_select_pinctrl_state(plat_priv, false);
+			if (ret)
+				return ret;
 			wlan_en_state = 0;
 		}
 

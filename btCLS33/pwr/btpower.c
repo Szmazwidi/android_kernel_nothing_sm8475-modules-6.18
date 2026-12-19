@@ -903,6 +903,7 @@ static int bt_configure_gpios(int on)
 			rc = gpio_direction_output(bt_reset_gpio, 1);
 			if (rc) {
 				pr_err("%s: Unable to set direction\n", __func__);
+				btpower_set_xo_clk_gpio_state(false);
 				return rc;
 			}
 			power_src.platform_state[BT_RESET_GPIO] =
@@ -936,6 +937,7 @@ static int bt_configure_gpios(int on)
 			rc = gpio_direction_output(bt_reset_gpio, 1);
 			if (rc) {
 				pr_err("%s: Unable to set direction\n", __func__);
+				btpower_set_xo_clk_gpio_state(false);
 				return rc;
 			}
 			power_src.platform_state[BT_RESET_GPIO] =
@@ -953,6 +955,7 @@ static int bt_configure_gpios(int on)
 			rc = gpio_direction_output(bt_reset_gpio, 1);
 			if (rc) {
 				pr_err("%s: Unable to set direction\n", __func__);
+				btpower_set_xo_clk_gpio_state(false);
 				return rc;
 			}
 			power_src.platform_state[BT_RESET_GPIO] =
