@@ -24,8 +24,19 @@ const char *cmd_set_sfm_map[DSI_CMD_SFM_MAX] = {
 	"switch-1hz-no-dimming-command",
 };
 
-extern struct dsi_panel *nt_panel;
-extern struct sde_connector *panel_feature_sde_conn;
+/* The sysfs owner is kept alive until its active callbacks have drained. */
+static struct dsi_panel *nt_sfm_panel(struct sde_connector *conn)
+{
+    struct dsi_display *display;
+
+    if (!conn || conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+        conn->ops.cmd_transfer != dsi_display_cmd_transfer)
+        return NULL;
+    display = conn->display;
+    if (!display || !nt_is_panel_detected(display->panel))
+        return NULL;
+    return display->panel;
+}
 
 int nt_display_alloc_sfm_cmd_packets(struct dsi_display_refresh_rate_cmd_set *cmd,
 					u32 packet_count);
@@ -101,145 +112,118 @@ free_partial:
 
 int set_refresh_rate(struct sde_connector *sde_conn, int index)
 {
-	struct dsi_panel *panel = nt_panel;
-	int skip_flag = 0;
-	int err_flag = 0;
+    struct dsi_panel *panel = nt_sfm_panel(sde_conn);
+    enum dsi_cmd_sfm_set_type commands[3];
+    size_t lengths[3];
+    const char *wire_cmds[3];
+    size_t n = 0, i;
 
-	switch (index)
-	{
-	case 0:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_30HZ_DIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 1:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_10HZ_DIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 2:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_1HZ_DIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 7:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_TE_FOLLOW_SOURCE].cmds, COMMAND_LENGTH_1_BYTE_SEND);
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_60HZ_NODIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 8:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_TE_NOTFOLLOW_SOURCE].cmds, COMMAND_LENGTH_1_BYTE_SEND);
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_30HZ_NODIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 9:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_24HZ_NODIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 10:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_TE_NOTFOLLOW_SOURCE].cmds, COMMAND_LENGTH_1_BYTE_SEND);
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_10HZ_NODIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 11:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_1HZ_NODIMMING].cmds, COMMAND_LENGTH_2_BYTE_SEND);
-		break;
-	case 16:
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_DISABLE_SKIP_FRAME_MODE].cmds, COMMAND_LENGTH_1_BYTE_SEND);
-		skip_flag = 1;
-		break;
-	default:
-		SDE_ERROR("set refresh rate failed, invalid index: %d\n", index);
-		err_flag = -1;
-		break;
-	}
+    if (!sde_conn || !panel)
+        return -ENODEV;
 
-	if (!skip_flag && !err_flag) {
-		nt_tx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_SET_FRAME].cmds, COMMAND_LENGTH_1_BYTE_SEND);
-	}
+    switch (index) {
+    case 0:
+        commands[n] = DSI_CMD_30HZ_DIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 1:
+        commands[n] = DSI_CMD_10HZ_DIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 2:
+        commands[n] = DSI_CMD_1HZ_DIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 7:
+        commands[n] = DSI_CMD_TE_FOLLOW_SOURCE;
+        lengths[n++] = COMMAND_LENGTH_1_BYTE_SEND;
+        commands[n] = DSI_CMD_60HZ_NODIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 8:
+        commands[n] = DSI_CMD_TE_NOTFOLLOW_SOURCE;
+        lengths[n++] = COMMAND_LENGTH_1_BYTE_SEND;
+        commands[n] = DSI_CMD_30HZ_NODIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 9:
+        commands[n] = DSI_CMD_24HZ_NODIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 10:
+        commands[n] = DSI_CMD_TE_NOTFOLLOW_SOURCE;
+        lengths[n++] = COMMAND_LENGTH_1_BYTE_SEND;
+        commands[n] = DSI_CMD_10HZ_NODIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 11:
+        commands[n] = DSI_CMD_1HZ_NODIMMING;
+        lengths[n++] = COMMAND_LENGTH_2_BYTE_SEND;
+        break;
+    case 16:
+        commands[n] = DSI_CMD_DISABLE_SKIP_FRAME_MODE;
+        lengths[n++] = COMMAND_LENGTH_1_BYTE_SEND;
+        break;
+    default:
+        return -EINVAL;
+    }
 
-	return err_flag;
+    if (index != 16) {
+        commands[n] = DSI_CMD_SET_FRAME;
+        lengths[n++] = COMMAND_LENGTH_1_BYTE_SEND;
+    }
+
+    /* Reject incomplete DT command sets before touching the panel. */
+    for (i = 0; i < n; i++) {
+        if (!panel->nt_cmd_sets[commands[i]].cmds ||
+            panel->nt_cmd_sets[commands[i]].count != lengths[i])
+            return -EINVAL;
+        wire_cmds[i] = panel->nt_cmd_sets[commands[i]].cmds;
+    }
+
+    return nt_sfm_tx_cmds(sde_conn, wire_cmds, lengths, n, index);
 }
 
 int get_refresh_rate(struct sde_connector *sde_conn)
 {
-	struct dsi_panel *panel = nt_panel;
-	int reg_2f;
-	int reg_6d[2];
-	int rc;
-	int i, index = 0;
-	unsigned long refresh_rate = 0;
+    struct dsi_panel *panel = nt_sfm_panel(sde_conn);
+    const char *cmds[2];
+    const size_t lengths[2] = {COMMAND_LENGTH_GET_VALUE, COMMAND_LENGTH_GET_VALUE};
+    u8 reg_2f, reg_6d[2];
+    int rc;
 
-	rc = nt_rx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_GET_REG2F].cmds, COMMAND_LENGTH_GET_VALUE);
-	if (rc) {
-		SDE_ERROR("read refresh_rate failed: 2f, cmds: %s\n", panel->nt_cmd_sets[DSI_CMD_GET_REG2F].cmds);
-	}
-	reg_2f = sde_conn->cmd_rx_buf[0];
+    if (!panel)
+        return -ENODEV;
+    if (!panel->nt_cmd_sets[DSI_CMD_GET_REG2F].cmds ||
+        panel->nt_cmd_sets[DSI_CMD_GET_REG2F].count != lengths[0] ||
+        !panel->nt_cmd_sets[DSI_CMD_GET_REG6D].cmds ||
+        panel->nt_cmd_sets[DSI_CMD_GET_REG6D].count != lengths[1])
+        return -EINVAL;
+    cmds[0] = panel->nt_cmd_sets[DSI_CMD_GET_REG2F].cmds;
+    cmds[1] = panel->nt_cmd_sets[DSI_CMD_GET_REG6D].cmds;
+    rc = nt_sfm_readback(sde_conn, cmds, lengths, &reg_2f, reg_6d);
+    if (rc)
+        return rc;
+    if (reg_2f == 0x00 || reg_2f == 0x01)
+        return 16;
+    if (reg_2f != 0x30)
+        return -EIO;
 
-	if (reg_2f != 0x00 && reg_2f != 0x01) {
-		rc = nt_rx_cmd(sde_conn, panel->nt_cmd_sets[DSI_CMD_GET_REG6D].cmds, COMMAND_LENGTH_GET_VALUE);
-		if (rc) {
-			SDE_ERROR("read refresh_rate failed: 6d, cmds: %s\n", panel->nt_cmd_sets[DSI_CMD_GET_REG6D].cmds);
-		}
-		for (i = 0; i < sde_conn->rx_len; i++)
-		{
-			reg_6d[i] = sde_conn->cmd_rx_buf[i];
-		}
-	}
+    if (reg_6d[1]) {
+        switch (reg_6d[0]) {
+        case 0x02: return 0;
+        case 0x04: return 1;
+        case 0x05: return 2;
+        default: return -EIO;
+        }
+    }
 
-	switch (reg_2f) {
-	case 0x00:
-		refresh_rate = 120;
-		index = 16;
-		break;
-	case 0x01:
-		refresh_rate = 90;
-		index = 16;
-		break;
-	case 0x30:
-		if(reg_6d[1]) {
-			switch (reg_6d[0]) {
-			case 0x02:
-				refresh_rate = 30;
-				index = 0;
-				break;
-			case 0x04:
-				refresh_rate = 10;
-				index = 1;
-				break;
-			case 0x05:
-				refresh_rate = 1;
-				index = 2;
-				break;
-			default:
-				index = -1;
-				SDE_ERROR("unknown 6d value: %d\n", reg_6d[0]);
-				break;
-			}
-		} else {
-			switch (reg_6d[0]) {
-			case 0x00:
-				refresh_rate = 60;
-				index = 7;
-				break;
-			case 0x06:
-				refresh_rate = 30;
-				index = 8;
-				break;
-			case 0x03:
-				refresh_rate = 24;
-				index = 9;
-				break;
-			case 0x07:
-				refresh_rate = 10;
-				index = 10;
-				break;
-			case 0x05:
-				refresh_rate = 1;
-				index = 11;
-				break;
-			default:
-				index = -1;
-				SDE_ERROR("unknown 6d value: %d\n", reg_6d[0]);
-				break;
-			}
-		}
-		break;
-	default:
-		SDE_ERROR("invalid data\n");
-		index = -1;
-		break;
-	}
-	return index;
+    switch (reg_6d[0]) {
+    case 0x00: return 7;
+    case 0x06: return 8;
+    case 0x03: return 9;
+    case 0x07: return 10;
+    case 0x05: return 11;
+    default: return -EIO;
+    }
 }
-

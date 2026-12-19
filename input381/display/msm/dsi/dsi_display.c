@@ -10,9 +10,12 @@
 #include <linux/err.h>
 #include <linux/version.h>
 #include <linux/ktime.h>
+#include <linux/moduleparam.h>
+#include <linux/printk.h>
 
 #include "msm_drv.h"
 #include "sde_connector.h"
+#include "sde_vm.h"
 #include "msm_mmu.h"
 #include "dsi_display.h"
 #include "dsi_panel.h"
@@ -55,7 +58,34 @@ static struct dsi_display_boot_param boot_displays[MAX_DSI_ACTIVE_DISPLAY] = {
 
 int nt_cur_refresh_rate = 120;
 
+/* Disabled on first boot. Load-time opt-in only: no sysfs runtime toggle
+ * can race a trial or strand a dirty panel on deactivation.
+ */
+static bool pong_ltpo_trial;
+module_param(pong_ltpo_trial, bool, 0444);
+MODULE_PARM_DESC(pong_ltpo_trial, "Opt in to experimental Pong SFM at module load (default off)");
+
+/* Diagnostic output is enabled only with the existing experimental opt-in. */
+#define PONG_SFM_DIAG(...) do { \
+	if (pong_ltpo_trial) \
+		pr_info_ratelimited(__VA_ARGS__); \
+} while (0)
+
+/* B04 diagnostic: retain original predicate and short-circuit order. */
+static bool dsi_sfm_diag_guard(bool blocked, const char *op, const char *reason)
+{
+	if (blocked)
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=%s guard=%s rc=%d\n",
+				    op, reason, -EBUSY);
+	return blocked;
+}
+
 static void dsi_display_panel_id_notification(struct dsi_display *display);
+extern int finger_hbm_flag;
+extern int panel_hbm_flag;
+static int dsi_sfm_restore_locked(struct dsi_display *display);
+static void dsi_sfm_quiesce(struct dsi_display *display);
+static void dsi_sfm_rearm(struct dsi_display *display);
 
 static const struct of_device_id dsi_display_dt_match[] = {
 	{.compatible = "qcom,dsi-display"},
@@ -244,13 +274,29 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 	u32 bl_scale, bl_scale_sv;
 	u64 bl_temp;
 	int rc = 0;
+	bool sfm_panel;
 
 	if (dsi_display == NULL || dsi_display->panel == NULL)
 		return -EINVAL;
 
 	panel = dsi_display->panel;
-
+	sfm_panel = pong_ltpo_trial && nt_is_panel_detected(panel);
+	if (sfm_panel)
+		mutex_lock(&dsi_display->display_lock);
 	mutex_lock(&panel->panel_lock);
+	if (sfm_panel && panel->sfm_trial_dirty) {
+		rc = panel->sfm_trial_ready ?
+			dsi_sfm_restore_locked(dsi_display) : -EBUSY;
+		if (rc) {
+			DSI_ERR("SFM restore before backlight failed: %d\n", rc);
+			if (READ_ONCE(finger_hbm_flag) || READ_ONCE(panel_hbm_flag) ||
+			    (panel->bl_config.bl_hbm_level &&
+			     bl_lvl >= panel->bl_config.bl_hbm_level))
+				goto error;
+			/* Normal brightness remains available for recovery. */
+			rc = 0;
+		}
+	}
 	if (!dsi_panel_initialized(panel)) {
 		rc = -EINVAL;
 		goto error;
@@ -288,6 +334,8 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 
 error:
 	mutex_unlock(&panel->panel_lock);
+	if (sfm_panel)
+		mutex_unlock(&dsi_display->display_lock);
 	return rc;
 }
 
@@ -435,7 +483,7 @@ static irqreturn_t dsi_display_panel_te_irq_handler(int irq, void *data)
 		return IRQ_HANDLED;
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_CASE1);
-	complete(&display->esd_te_gate);
+	complete_all(&display->esd_te_gate);
 	return IRQ_HANDLED;
 }
 
@@ -459,9 +507,10 @@ static void dsi_display_change_te_irq_status(struct dsi_display *display,
 
 static int dsi_display_register_te_irq(struct dsi_display *display)
 {
-	int rc, te_irq;
+	int rc = 0;
 	struct platform_device *pdev;
 	struct device *dev;
+	int te_irq;
 
 	pdev = display->pdev;
 	if (!pdev) {
@@ -470,10 +519,14 @@ static int dsi_display_register_te_irq(struct dsi_display *display)
 	}
 
 	dev = &pdev->dev;
+	if (!dev) {
+		DSI_ERR("invalid device\n");
+		return -ENODEV;
+	}
 
 	if (display->trusted_vm_env) {
 		DSI_INFO("GPIO's are not enabled in trusted VM\n");
-		return -EOPNOTSUPP;
+		return -ENODEV;
 	}
 
 	if (!gpio_is_valid(display->disp_te_gpio)) {
@@ -481,13 +534,13 @@ static int dsi_display_register_te_irq(struct dsi_display *display)
 		goto error;
 	}
 
+	init_completion(&display->esd_te_gate);
 	te_irq = gpio_to_irq(display->disp_te_gpio);
-	if (te_irq < 0) {
-		rc = te_irq;
+
+	if (te_irq <= 0) {
+		rc = te_irq ? te_irq : -EINVAL;
 		goto error;
 	}
-
-	init_completion(&display->esd_te_gate);
 
 	rc = devm_request_irq(dev, te_irq, dsi_display_panel_te_irq_handler,
 			      IRQF_TRIGGER_FALLING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
@@ -497,7 +550,7 @@ static int dsi_display_register_te_irq(struct dsi_display *display)
 		goto error;
 	}
 
-	/* Avoid deferred spurious irqs with disable_irq(). */
+	/* Arm only after we own the IRQ and the completion is ready. */
 	irq_set_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
 	display->is_te_irq_enabled = false;
 
@@ -814,15 +867,16 @@ static int dsi_display_read_status(struct dsi_display_ctrl *ctrl,
 		}
 
 		rc = dsi_ctrl_cmd_transfer(ctrl->ctrl, &cmds[i]);
-		if (rc <= 0) {
-			DSI_ERR("rx cmd transfer failed rc=%d\n", rc);
-		} else {
-			memcpy(config->return_buf + start,
-				config->status_buf, lenp[i]);
-			start += lenp[i];
+		dsi_ctrl_transfer_unprepare(ctrl->ctrl, cmds[i].ctrl_flags);
+
+		/* A later command must not hide a missing status byte. */
+		if (rc <= 0 || rc < lenp[i]) {
+			DSI_ERR("rx cmd transfer failed rc=%d need=%d\n", rc, lenp[i]);
+			return rc < 0 ? rc : -EIO;
 		}
 
-		dsi_ctrl_transfer_unprepare(ctrl->ctrl, cmds[i].ctrl_flags);
+		memcpy(config->return_buf + start, config->status_buf, lenp[i]);
+		start += lenp[i];
 	}
 
 	return rc;
@@ -909,8 +963,9 @@ static int dsi_display_status_bta_request(struct dsi_display *display)
 static int dsi_display_status_check_te(struct dsi_display *display,
 		int rechecks)
 {
-	int rc = 1, i, te_irq;
-	const unsigned long esd_te_timeout = msecs_to_jiffies(60);
+	int rc = 1, i = 0;
+	int te_irq;
+	int const esd_te_timeout = msecs_to_jiffies(3*20);
 
 	if (!rechecks)
 		return rc;
@@ -922,9 +977,12 @@ static int dsi_display_status_check_te(struct dsi_display *display,
 	dsi_display_change_te_irq_status(display, true);
 
 	for (i = 0; i < rechecks; i++) {
+		/* Do not discard the first edge delivered by enable_irq(). */
+		if (i)
+			reinit_completion(&display->esd_te_gate);
 		if (!wait_for_completion_timeout(&display->esd_te_gate,
 					esd_te_timeout)) {
-			DSI_ERR("TE check failed\n");
+			DSI_ERR("TE check failed after %d/%d edges\n", i, rechecks);
 			rc = -EINVAL;
 			break;
 		}
@@ -1036,8 +1094,11 @@ int dsi_display_check_status(struct drm_connector *connector, void *display,
 	}
 
 	/* Handle Panel failures during display disable sequence */
-	if (rc <=0)
+	if (rc <=0) {
+		panel->sfm_full_enable_ok = false;
+		panel->sfm_trial_ready = false;
 		atomic_set(&panel->esd_recovery_pending, 1);
+	}
 	else
 		/* Enable error interrupts post an ESD success */
 		dsi_display_toggle_error_interrupt_status(dsi_display, true);
@@ -1069,12 +1130,12 @@ static int dsi_display_ctrl_get_host_init_state(struct dsi_display *dsi_display,
 	return rc;
 }
 
-static int dsi_display_cmd_rx(struct dsi_display *display,
-			      struct dsi_cmd_desc *cmd)
+static int dsi_display_cmd_rx_locked(struct dsi_display *display,
+		struct dsi_cmd_desc *cmd, bool strict)
 {
 	struct dsi_display_ctrl *m_ctrl = NULL;
 	u32 flags = 0;
-	int rc = 0;
+	int rc = 0, clk_rc, cleanup_rc;
 
 	if (!display || !display->panel)
 		return -EINVAL;
@@ -1083,37 +1144,170 @@ static int dsi_display_cmd_rx(struct dsi_display *display,
 	if (!m_ctrl || !m_ctrl->ctrl)
 		return -EINVAL;
 
-	/* acquire panel_lock to make sure no commands are in progress */
-	dsi_panel_acquire_panel_lock(display->panel);
 	if (!display->panel->panel_initialized) {
 		DSI_DEBUG("panel not initialized\n");
-		goto release_panel_lock;
+		return strict ? -EBUSY : 0;
 	}
 
 	if (phy_pll_bypass(display))
-		goto release_panel_lock;
+		return strict ? -EOPNOTSUPP : 0;
+	if (strict && atomic_read(&display->panel->esd_recovery_pending))
+		return -EBUSY;
 
 	flags = DSI_CTRL_CMD_READ;
 
-	dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_ON);
+	clk_rc = dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_ON);
+	if (strict && clk_rc) {
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=rx stage=clock_on rc=%d\n", clk_rc);
+		return clk_rc < 0 ? clk_rc : -EIO;
+	}
 	dsi_display_toggle_error_interrupt_status(display, false);
 	cmd->ctrl_flags = flags;
 	dsi_display_set_cmd_tx_ctrl_flags(display, cmd);
+	if (strict) {
+		cmd->ctrl_flags &= ~DSI_CTRL_CMD_ASYNC_WAIT;
+		cmd->ctrl_flags |= DSI_CTRL_CMD_STRICT_COMPLETION;
+	}
 	rc = dsi_ctrl_transfer_prepare(m_ctrl->ctrl, cmd->ctrl_flags);
 	if (rc) {
 		DSI_ERR("prepare for rx cmd transfer failed rc = %d\n", rc);
+		if (strict && rc > 0)
+			rc = -EIO;
 		goto enable_error_interrupts;
 	}
 	rc = dsi_ctrl_cmd_transfer(m_ctrl->ctrl, cmd);
 	if (rc <= 0)
 		DSI_ERR("rx cmd transfer failed rc = %d\n", rc);
-	dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, cmd->ctrl_flags);
+	cleanup_rc = dsi_ctrl_transfer_unprepare(m_ctrl->ctrl, cmd->ctrl_flags);
+	if (strict && rc >= 0 && cleanup_rc) {
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=rx stage=unprepare rx_rc=%d rc=%d\n",
+				    rc, cleanup_rc);
+		rc = cleanup_rc < 0 ? cleanup_rc : -EIO;
+	}
 
 enable_error_interrupts:
 	dsi_display_toggle_error_interrupt_status(display, true);
-	dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_OFF);
-release_panel_lock:
+	clk_rc = dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_OFF);
+	if (strict && rc >= 0 && clk_rc) {
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=rx stage=clock_off rx_rc=%d rc=%d\n",
+				    rc, clk_rc);
+		rc = clk_rc < 0 ? clk_rc : -EIO;
+	}
+	return rc;
+}
+
+static int dsi_display_cmd_rx(struct dsi_display *display,
+		struct dsi_cmd_desc *cmd)
+{
+	int rc;
+
+	if (!display || !display->panel)
+		return -EINVAL;
+	dsi_panel_acquire_panel_lock(display->panel);
+	rc = dsi_display_cmd_rx_locked(display, cmd, false);
 	dsi_panel_release_panel_lock(display->panel);
+	return rc;
+}
+
+/* A register read is one DCS read packet preceded by its expected RX size. */
+static int dsi_sfm_decode_read(const u8 *wire, size_t length,
+		struct dsi_cmd_desc *cmd, u8 *rx, u8 expected, u8 reg)
+{
+	if (!wire || !cmd || !rx || length != 9 || wire[0] != expected ||
+	    wire[1] != 0x06 || wire[3] > 3 || wire[6] || wire[7] != 1 ||
+	    wire[8] != reg ||
+	    (wire[4] & (MIPI_DSI_MSG_BATCH_COMMAND | MIPI_DSI_MSG_ASYNC_OVERRIDE)))
+		return -EINVAL;
+
+	cmd->msg.type = wire[1];
+	cmd->msg.channel = wire[3];
+	cmd->msg.flags = wire[4] | MIPI_DSI_MSG_UNICAST_COMMAND;
+	cmd->ctrl = 0;
+	cmd->post_wait_ms = wire[5];
+	cmd->msg.tx_len = 1;
+	cmd->msg.tx_buf = wire + 8;
+	cmd->msg.rx_len = expected;
+	cmd->msg.rx_buf = rx;
+	cmd->last_command = true;
+	return 0;
+}
+
+/* Both registers describe one panel state; hold the existing locks across them. */
+int dsi_display_sfm_readback(struct dsi_display *display, const u8 *wire,
+		size_t length, u8 *reg2f, u8 reg6d[2])
+{
+	struct dsi_cmd_desc cmds[2] = {};
+	struct dsi_panel *panel;
+	u8 first = 0, second[2] = {};
+	bool state = false;
+	int rc;
+
+	if (!display || !wire || length != 18 || !reg2f || !reg6d)
+		return -EINVAL;
+	rc = dsi_sfm_decode_read(wire, 9, &cmds[0], &first, 1, 0x2f);
+	if (rc)
+		return rc;
+	rc = dsi_sfm_decode_read(wire + 9, 9, &cmds[1], second, 2, 0x6d);
+	if (rc)
+		return rc;
+
+	mutex_lock(&display->display_lock);
+	panel = display->panel;
+	if (!nt_is_panel_detected(panel)) {
+		rc = -ENODEV;
+		goto unlock_display;
+	}
+	dsi_panel_acquire_panel_lock(panel);
+	if (dsi_sfm_diag_guard(msm_sfm_commit_inflight(), "readback", "COMMIT_INFLIGHT") ||
+	    dsi_sfm_diag_guard(!panel->panel_initialized, "readback", "PANEL_UNINITIALIZED") ||
+	    dsi_sfm_diag_guard(!READ_ONCE(display->enabled), "readback", "DISPLAY_DISABLED") ||
+	    dsi_sfm_diag_guard(panel->power_mode != SDE_MODE_DPMS_ON, "readback", "POWER_NOT_ON") ||
+	    dsi_sfm_diag_guard(!panel->cur_mode, "readback", "NO_MODE") ||
+	    dsi_sfm_diag_guard(atomic_read(&panel->esd_recovery_pending), "readback", "ESD_PENDING")) {
+		rc = -EBUSY;
+		goto unlock_panel;
+	}
+	if (is_sim_panel(display)) {
+		rc = -EOPNOTSUPP;
+		goto unlock_panel;
+	}
+	rc = dsi_display_ctrl_get_host_init_state(display, &state);
+	if (rc || !state) {
+		if (rc >= 0)
+			rc = -EPERM;
+		goto unlock_panel;
+	}
+	rc = dsi_display_cmd_rx_locked(display, &cmds[0], true);
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=readback reg=2f rx_rc=%d expected=1 value=%02x\n",
+			    rc, (unsigned int)first);
+	if (rc != 1) {
+		if (rc >= 0)
+			rc = -EIO;
+		goto unlock_panel;
+	}
+	if (first == 0x30) {
+		rc = dsi_display_cmd_rx_locked(display, &cmds[1], true);
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=readback reg=6d rx_rc=%d expected=2 value=%02x,%02x\n",
+				    rc, (unsigned int)second[0], (unsigned int)second[1]);
+		if (rc != 2) {
+			if (rc >= 0)
+				rc = -EIO;
+			goto unlock_panel;
+		}
+	}
+	if (dsi_sfm_diag_guard(atomic_read(&panel->esd_recovery_pending),
+			       "readback", "ESD_AFTER_RX")) {
+		rc = -EBUSY;
+		goto unlock_panel;
+	}
+	*reg2f = first;
+	memcpy(reg6d, second, sizeof(second));
+	rc = 0;
+unlock_panel:
+	dsi_panel_release_panel_lock(panel);
+unlock_display:
+	mutex_unlock(&display->display_lock);
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=readback final_rc=%d\n", rc);
 	return rc;
 }
 
@@ -1123,11 +1317,12 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
 		u32 cmd_buf_len)
 {
 	struct dsi_display *dsi_display = display;
-	int rc = 0, cnt = 0, i = 0;
+	int rc = 0;
+	u32 i, cnt = 0, limit;
 	bool state = false, transfer = false;
 	struct dsi_panel_cmd_set *set;
 
-	if (!dsi_display || !cmd_buf) {
+	if (!dsi_display || !cmd_buf || cmd_buf_len < 7) {
 		DSI_ERR("[DSI] invalid params\n");
 		return -EINVAL;
 	}
@@ -1138,6 +1333,16 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
 		transfer = true;
 
 	mutex_lock(&dsi_display->display_lock);
+	if (!dsi_display->panel) {
+		rc = -ENODEV;
+		goto reset_buf;
+	}
+	limit = dsi_display->panel->panel_mode == DSI_OP_CMD_MODE ?
+		SZ_4K : SZ_2K;
+	if (cmd_buf_len > limit) {
+		rc = -E2BIG;
+		goto reset_buf;
+	}
 	rc = dsi_display_ctrl_get_host_init_state(dsi_display, &state);
 
 	/**
@@ -1148,13 +1353,13 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
 		pr_warn_ratelimited("Command xfer attempted while device is in suspend state\n"
 				);
 		rc = -EPERM;
-		goto end;
+		goto reset_buf;
 	}
 	if (rc || !state) {
 		DSI_ERR("[DSI] Invalid host state %d rc %d\n",
 				state, rc);
 		rc = -EPERM;
-		goto end;
+		goto reset_buf;
 	}
 
 	SDE_EVT32(dsi_display->tx_cmd_buf_ndx, cmd_buf_len);
@@ -1165,12 +1370,12 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
 	 * ensure no performance issues.
 	 */
 	if (dsi_display->panel->panel_mode == DSI_OP_CMD_MODE) {
-		if ((dsi_display->tx_cmd_buf_ndx + cmd_buf_len) > SZ_4K) {
+		if (dsi_display->tx_cmd_buf_ndx > SZ_4K - cmd_buf_len) {
 			memset(dbgfs_tx_cmd_buf, 0, SZ_4K);
 			dsi_display->tx_cmd_buf_ndx = 0;
 		}
 	} else {
-		if ((dsi_display->tx_cmd_buf_ndx + cmd_buf_len) > SZ_2K) {
+		if (dsi_display->tx_cmd_buf_ndx > SZ_2K - cmd_buf_len) {
 			memset(dbgfs_tx_cmd_buf, 0, SZ_4K);
 			dsi_display->tx_cmd_buf_ndx = 0;
 		}
@@ -1184,11 +1389,24 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
 
 		set = &dsi_display->cmd_set;
 		set->count = 0;
-		dsi_panel_get_cmd_pkt_count(dbgfs_tx_cmd_buf,
+		rc = dsi_panel_get_cmd_pkt_count((const char *)dbgfs_tx_cmd_buf,
 				dsi_display->tx_cmd_buf_ndx, &cnt);
-		dsi_panel_alloc_cmd_packets(set, cnt);
-		dsi_panel_create_cmd_packets(dbgfs_tx_cmd_buf,
+		if (rc || !cnt) {
+			if (!rc)
+				rc = -EINVAL;
+			goto reset_buf;
+		}
+		rc = dsi_panel_alloc_cmd_packets(set, cnt);
+		if (rc)
+			goto reset_buf;
+		rc = dsi_panel_create_cmd_packets((const char *)dbgfs_tx_cmd_buf,
 				dsi_display->tx_cmd_buf_ndx, cnt, set->cmds);
+		if (rc) {
+			dsi_panel_dealloc_cmd_packets(set);
+			set->cmds = NULL;
+			set->count = 0;
+			goto reset_buf;
+		}
 		cmds = set->cmds;
 		dsi_display->tx_cmd_buf_ndx = 0;
 
@@ -1209,8 +1427,14 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
 		memset(dbgfs_tx_cmd_buf, 0, SZ_4K);
 		dsi_panel_destroy_cmd_packets(set);
 		dsi_panel_dealloc_cmd_packets(set);
+		set->cmds = NULL;
+		set->count = 0;
 	}
+	goto end;
 
+reset_buf:
+	memset(dbgfs_tx_cmd_buf, 0, SZ_4K);
+	dsi_display->tx_cmd_buf_ndx = 0;
 end:
 	mutex_unlock(&dsi_display->display_lock);
 	return rc;
@@ -1251,7 +1475,9 @@ int dsi_display_cmd_receive(void *display, const char *cmd_buf,
 	bool state = false;
 	int rc = -1;
 
-	if (!dsi_display || !cmd_buf || !recv_buf) {
+	if (!dsi_display || !cmd_buf || !recv_buf || !recv_buf_len ||
+	    cmd_buf_len < 7 ||
+	    (((u32)(u8)cmd_buf[5] << 8) | (u8)cmd_buf[6]) != cmd_buf_len - 7) {
 		DSI_ERR("[DSI] invalid params\n");
 		return -EINVAL;
 	}
@@ -1270,6 +1496,7 @@ int dsi_display_cmd_receive(void *display, const char *cmd_buf,
 
 	if (is_sim_panel(display)) {
 		DSI_DEBUG("Simulation panel doesn't support read commands\n");
+		rc = -EOPNOTSUPP;
 		goto end;
 	}
 
@@ -1302,6 +1529,7 @@ int dsi_display_cmd_receive(void *display, const char *cmd_buf,
 
 end:
 	mutex_unlock(&dsi_display->display_lock);
+	kfree(cmd.msg.tx_buf);
 	return rc;
 }
 
@@ -1364,12 +1592,20 @@ int dsi_display_set_power(struct drm_connector *connector,
 {
 	struct dsi_display *display = disp;
 	int rc = 0;
+	bool sfm_panel;
 
 	if (!display || !display->panel) {
 		DSI_ERR("invalid display/panel\n");
 		return -EINVAL;
 	}
 
+	sfm_panel = pong_ltpo_trial && nt_is_panel_detected(display->panel);
+	if (sfm_panel) {
+		mutex_lock(&display->display_lock);
+		if (power_mode != SDE_MODE_DPMS_ON ||
+		    display->panel->power_mode != SDE_MODE_DPMS_ON)
+			dsi_sfm_quiesce(display);
+	}
 	switch (power_mode) {
 	case SDE_MODE_DPMS_LP1:
 		rc = dsi_panel_set_lp1(display->panel);
@@ -1384,16 +1620,23 @@ int dsi_display_set_power(struct drm_connector *connector,
 		break;
 	case SDE_MODE_DPMS_OFF:
 	default:
-		return rc;
+		goto unlock;
 	}
 
 	SDE_EVT32(display->panel->power_mode, power_mode, rc);
 	DSI_DEBUG("Power mode transition from %d to %d %s",
 			display->panel->power_mode, power_mode,
 			rc ? "failed" : "successful");
-	if (!rc)
+	if (!rc) {
+		if (sfm_panel)
+			dsi_panel_acquire_panel_lock(display->panel);
 		display->panel->power_mode = power_mode;
-
+		if (sfm_panel)
+			dsi_panel_release_panel_lock(display->panel);
+	}
+unlock:
+	if (sfm_panel)
+		mutex_unlock(&display->display_lock);
 	return rc;
 }
 
@@ -3414,25 +3657,26 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
-int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
+static int dsi_host_transfer_sub_internal(struct mipi_dsi_host *host,
+		struct dsi_cmd_desc *cmd, bool strict)
 {
 	struct dsi_display *display;
-	int rc = 0;
+	int rc = 0, cleanup_rc;
 
 	if (!host || !cmd) {
 		DSI_ERR("Invalid params\n");
-		return 0;
+		return strict ? -EINVAL : 0;
 	}
 
 	display = to_dsi_display(host);
 
 	if (phy_pll_bypass(display))
-		return 0;
+		return strict ? -EOPNOTSUPP : 0;
 
 	/* Avoid sending DCS commands when ESD recovery is pending */
 	if (atomic_read(&display->panel->esd_recovery_pending)) {
 		DSI_DEBUG("ESD recovery pending\n");
-		return 0;
+		return strict ? -EBUSY : 0;
 	}
 
 	rc = dsi_display_wake_up(display);
@@ -3450,6 +3694,13 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
 	}
 
 	dsi_display_set_cmd_tx_ctrl_flags(display, cmd);
+	if (strict) {
+		cmd->ctrl_flags &= ~DSI_CTRL_CMD_ASYNC_WAIT;
+		cmd->ctrl_flags |= DSI_CTRL_CMD_STRICT_COMPLETION;
+		/* The checked lane is deliberately unicast, not broadcast. */
+		if (cmd->ctrl_flags & (DSI_CTRL_CMD_BROADCAST | DSI_CTRL_CMD_DEFER_TRIGGER))
+			return -EOPNOTSUPP;
+	}
 
 	if (cmd->ctrl_flags & DSI_CTRL_CMD_BROADCAST) {
 		rc = dsi_display_broadcast_cmd(display, cmd);
@@ -3470,12 +3721,402 @@ int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
 		if (rc)
 			DSI_ERR("[%s] cmd transfer failed, rc=%d\n", display->name, rc);
 
-		dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
+		cleanup_rc = dsi_ctrl_transfer_unprepare(display->ctrl[idx].ctrl, cmd->ctrl_flags);
+		if (strict && !rc && cleanup_rc)
+			rc = cleanup_rc < 0 ? cleanup_rc : -EIO;
 	}
 
 error:
 	return rc;
 }
+
+int dsi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
+{
+	return dsi_host_transfer_sub_internal(host, cmd, false);
+}
+
+/* Decode all SFM packets before the first transfer. No dbgfs queue or heap. */
+static int dsi_sfm_decode_packets(const u8 *data, size_t length,
+		struct dsi_cmd_desc *cmds, size_t capacity)
+{
+	size_t n = 0, payload;
+
+	if (!data || !cmds || !length)
+		return -EINVAL;
+
+	while (length) {
+		if (n >= capacity || length < 7 || data[5])
+			return -EINVAL;
+		payload = data[6];
+		if ((payload != 2 && payload != 3) || length < 7 + payload ||
+		    data[2] > 3 ||
+		    (data[3] & (MIPI_DSI_MSG_BATCH_COMMAND | MIPI_DSI_MSG_ASYNC_OVERRIDE)))
+			return -EINVAL;
+
+		cmds[n].msg.type = data[0];
+		cmds[n].msg.channel = data[2];
+		cmds[n].msg.flags = data[3];
+		cmds[n].ctrl = 0;
+		cmds[n].post_wait_ms = data[4];
+		cmds[n].msg.tx_len = payload;
+		cmds[n].msg.tx_buf = data + 7;
+		cmds[n].last_command = true;
+		n++;
+		length -= 7 + payload;
+		data += 7 + payload;
+	}
+	return n;
+}
+
+/* All helpers below require display_lock -> panel_lock unless noted. */
+static int dsi_sfm_host_ready_locked(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	struct sde_kms *kms;
+	bool state = false;
+	int rc;
+
+	if (!nt_is_panel_detected(panel))
+		return -ENODEV;
+	if (dsi_sfm_diag_guard(!panel->panel_initialized, "host_ready", "PANEL_UNINITIALIZED") ||
+	    dsi_sfm_diag_guard(!panel->cur_mode, "host_ready", "NO_MODE") ||
+	    dsi_sfm_diag_guard(panel->power_mode != SDE_MODE_DPMS_ON, "host_ready", "POWER_NOT_ON") ||
+	    dsi_sfm_diag_guard(atomic_read(&panel->esd_recovery_pending), "host_ready", "ESD_PENDING"))
+		return -EBUSY;
+	/* Lifecycle callbacks do not all own vm_res_lock. Restrict the trial
+	 * to non-VM, single-controller, non-secure command-mode panels. */
+	kms = sde_connector_get_kms(display->drm_conn);
+	if (!kms || sde_vm_is_enabled(kms) || is_sim_panel(display) ||
+	    is_skip_op_required(display) || display->ctrl_count != 1 ||
+	    display->cmd_master_idx != 0 || !display->ctrl[0].ctrl ||
+	    !display->ctrl[0].phy || display->ctrl[0].ctrl->secure_mode ||
+	    phy_pll_bypass(display) || panel->panel_mode != DSI_OP_CMD_MODE)
+		return -EOPNOTSUPP;
+	rc = dsi_display_ctrl_get_host_init_state(display, &state);
+	if (rc)
+		return rc < 0 ? rc : -EIO;
+	return state ? 0 : -EPERM;
+}
+
+static int dsi_sfm_pack_one(struct dsi_panel *panel,
+		enum dsi_cmd_sfm_set_type type, size_t length, u8 *wire, size_t capacity)
+{
+	const char *cmd = panel->nt_cmd_sets[type].cmds;
+
+	if (!cmd || panel->nt_cmd_sets[type].count != length)
+		return -EINVAL;
+	return nt_sfm_pack_cmds(&cmd, &length, 1, wire, capacity);
+}
+
+/* Verified Pong DTBO: nominal 120 Hz timing switch writes 2F=00, 5A=00.
+ * Both commands must be available and match the pinned panel protocol.
+ * No undocumented read of 5A: successful TX is not physical TE evidence.
+ */
+static int dsi_sfm_native_cmd_locked(struct dsi_panel *panel,
+		u8 wire[18], struct dsi_cmd_desc cmds[2])
+{
+	static const u8 expected[] = {
+		0x39, 1, 0, 1, 0, 0, 2, 0x2f, 0,
+		0x39, 1, 0, 1, 0, 0, 2, 0x5a, 0,
+	};
+	int rc = dsi_sfm_pack_one(panel, DSI_CMD_DISABLE_SKIP_FRAME_MODE,
+			COMMAND_LENGTH_1_BYTE_SEND, wire, 9);
+
+	if (rc != 9)
+		return rc < 0 ? rc : -EINVAL;
+	rc = dsi_sfm_pack_one(panel, DSI_CMD_TE_NOTFOLLOW_SOURCE,
+			COMMAND_LENGTH_1_BYTE_SEND, wire + 9, 9);
+	if (rc != 9)
+		return rc < 0 ? rc : -EINVAL;
+	if (memcmp(wire, expected, sizeof(expected)))
+		return -EINVAL;
+	rc = dsi_sfm_decode_packets(wire, sizeof(expected), cmds, 2);
+	return rc == 2 ? 0 : (rc < 0 ? rc : -EINVAL);
+}
+
+/* The trial recognises only the two states it owns, not every SFM index. */
+static int dsi_sfm_trial_read_locked(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	struct dsi_cmd_desc cmds[2] = {};
+	u8 wire[18], reg2f = 0, reg6d[2] = {};
+	int rc;
+
+	rc = dsi_sfm_host_ready_locked(display);
+	if (rc)
+		return rc;
+	if (dsi_sfm_diag_guard(panel->cur_mode->timing.refresh_rate != 120,
+			       "trial_read", "BASE_NOT_120"))
+		return -EBUSY;
+	rc = dsi_sfm_pack_one(panel, DSI_CMD_GET_REG2F,
+			COMMAND_LENGTH_GET_VALUE, wire, 9);
+	if (rc != 9)
+		return rc < 0 ? rc : -EINVAL;
+	rc = dsi_sfm_pack_one(panel, DSI_CMD_GET_REG6D,
+			COMMAND_LENGTH_GET_VALUE, wire + 9, 9);
+	if (rc != 9)
+		return rc < 0 ? rc : -EINVAL;
+	rc = dsi_sfm_decode_read(wire, 9, &cmds[0], &reg2f, 1, 0x2f);
+	if (rc)
+		return rc;
+	rc = dsi_sfm_decode_read(wire + 9, 9, &cmds[1], reg6d, 2, 0x6d);
+	if (rc)
+		return rc;
+	rc = dsi_display_cmd_rx_locked(display, &cmds[0], true);
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=trial_read reg=2f rx_rc=%d expected=1 value=%02x\n",
+			    rc, (unsigned int)reg2f);
+	if (rc != 1)
+		return rc < 0 ? rc : -EIO;
+	if (reg2f == 0x00)
+		return atomic_read(&panel->esd_recovery_pending) ? -EBUSY : 16;
+	if (reg2f != 0x30)
+		return -EIO;
+	rc = dsi_display_cmd_rx_locked(display, &cmds[1], true);
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=trial_read reg=6d rx_rc=%d expected=2 value=%02x,%02x\n",
+			    rc, (unsigned int)reg6d[0], (unsigned int)reg6d[1]);
+	if (rc != 2)
+		return rc < 0 ? rc : -EIO;
+	if (atomic_read(&panel->esd_recovery_pending))
+		return -EBUSY;
+	return reg6d[0] == 0x06 && !reg6d[1] ? 8 : -EIO;
+}
+
+static int dsi_sfm_send_locked(struct dsi_display *display,
+		struct dsi_cmd_desc *cmds, int n)
+{
+	int i, rc;
+
+	for (i = 0; i < n; i++) {
+		rc = dsi_host_transfer_sub_internal(&display->host, &cmds[i], true);
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=tx step=%d/%d rc=%d\n",
+				    i + 1, n, rc);
+		if (rc)
+			return rc < 0 ? rc : -EIO;
+		if (cmds[i].post_wait_ms)
+			usleep_range(cmds[i].post_wait_ms * 1000,
+				     cmds[i].post_wait_ms * 1000 + 10);
+	}
+	return 0;
+}
+
+/* Do not clear dirty on an error, a power cycle, or a cached register value. */
+static int dsi_sfm_restore_locked(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	struct dsi_cmd_desc cmds[2] = {};
+	u8 wire[18];
+	int rc;
+
+	if (!panel->sfm_trial_dirty) {
+		rc = dsi_sfm_trial_read_locked(display);
+		return rc == 16 ? 0 : (rc < 0 ? rc : -EBUSY);
+	}
+	rc = dsi_sfm_host_ready_locked(display);
+	if (rc)
+		goto failed;
+	/* Never inject the 120-Hz native command into a different host mode. */
+	if (panel->cur_mode->timing.refresh_rate != 120) {
+		rc = -EBUSY;
+		goto failed;
+	}
+	rc = dsi_sfm_native_cmd_locked(panel, wire, cmds);
+	if (rc)
+		goto failed;
+	rc = dsi_sfm_send_locked(display, cmds, ARRAY_SIZE(cmds));
+	if (rc)
+		goto failed;
+	rc = dsi_sfm_trial_read_locked(display);
+	if (rc != 16) {
+		rc = rc < 0 ? rc : -EIO;
+		goto failed;
+	}
+	panel->sfm_trial_dirty = false;
+	return 0;
+failed:
+	panel->sfm_trial_ready = false;
+	return rc;
+}
+
+/* display_lock held by the caller. Normal paths do not issue SFM I/O. */
+static void dsi_sfm_quiesce(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	int rc;
+
+	if (!pong_ltpo_trial || !nt_is_panel_detected(panel))
+		return;
+	dsi_panel_acquire_panel_lock(panel);
+	panel->sfm_full_enable_ok = false;
+	panel->sfm_trial_ready = false;
+	if (panel->sfm_trial_dirty) {
+		rc = dsi_sfm_restore_locked(display);
+		if (rc)
+			DSI_ERR("SFM restore before transition failed: %d\n", rc);
+	}
+	dsi_panel_release_panel_lock(panel);
+}
+
+/* Called before dirty connector properties and panel commands are applied. */
+void dsi_display_sfm_before_commit(struct dsi_display *display)
+{
+	struct dsi_panel *panel;
+	int rc;
+
+	if (!pong_ltpo_trial || !display || !nt_is_panel_detected(display->panel))
+		return;
+	mutex_lock(&display->display_lock);
+	panel = display->panel;
+	if (!nt_is_panel_detected(panel))
+		goto unlock;
+	dsi_panel_acquire_panel_lock(panel);
+	if (panel->sfm_trial_dirty && panel->sfm_trial_ready) {
+		rc = dsi_sfm_restore_locked(display);
+		if (rc)
+			DSI_ERR("SFM restore before commit failed: %d\n", rc);
+	}
+	dsi_panel_release_panel_lock(panel);
+unlock:
+	mutex_unlock(&display->display_lock);
+}
+
+/* display_lock held; only a successful full post-enable rearms the trial. */
+static void dsi_sfm_rearm(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	int rc = 0;
+
+	if (!pong_ltpo_trial || !nt_is_panel_detected(panel))
+		return;
+	dsi_panel_acquire_panel_lock(panel);
+	panel->sfm_trial_ready = false;
+	if (!panel->sfm_full_enable_ok) {
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=rearm guard=FULL_ENABLE_NOT_SEEN\n");
+		goto unlock;
+	}
+	panel->sfm_full_enable_ok = false;
+	if (panel->sfm_trial_dirty)
+		rc = dsi_sfm_restore_locked(display);
+	if (!rc && !panel->sfm_trial_dirty && panel->panel_initialized &&
+	    panel->cur_mode && panel->cur_mode->timing.refresh_rate == 120 &&
+	    panel->power_mode == SDE_MODE_DPMS_ON &&
+	    !atomic_read(&panel->esd_recovery_pending))
+		panel->sfm_trial_ready = true;
+	if (rc)
+		DSI_ERR("SFM restore after enable failed: %d\n", rc);
+unlock:
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=rearm ready=%d dirty=%d rc=%d\n",
+			    panel->sfm_trial_ready, panel->sfm_trial_dirty, rc);
+	dsi_panel_release_panel_lock(panel);
+}
+
+int dsi_display_sfm_transfer(struct dsi_display *display,
+		const u8 *data, size_t length, int index)
+{
+	static const u8 trial_wire[] = {
+		0x39, 1, 0, 1, 0, 0, 2, 0x5a, 0,
+		0x39, 1, 0, 1, 0, 0, 3, 0x6d, 6, 0,
+		0x39, 1, 0, 1, 0, 0, 2, 0x2f, 0x30,
+	};
+	static const u8 native_wire[] = {0x39, 1, 0, 1, 0, 0, 2, 0x2f, 0};
+	struct dsi_cmd_desc cmds[3] = {}, restore[2] = {};
+	struct dsi_panel *panel;
+	u8 restore_wire[18];
+	int n, rc, restore_rc;
+
+	if (!display)
+		return -ENODEV;
+	if (!pong_ltpo_trial || (index != 8 && index != 16))
+		return -EOPNOTSUPP;
+	if (!data || (index == 8 ?
+	    (length != sizeof(trial_wire) || memcmp(data, trial_wire, length)) :
+	    (length != sizeof(native_wire) || memcmp(data, native_wire, length))))
+		return -EINVAL;
+	n = dsi_sfm_decode_packets(data, length, cmds, ARRAY_SIZE(cmds));
+	if (n < 0)
+		return n;
+	if (n != (index == 8 ? 3 : 1))
+		return -EINVAL;
+
+	mutex_lock(&display->display_lock);
+	panel = display->panel;
+	if (!nt_is_panel_detected(panel)) {
+		rc = -ENODEV;
+		goto unlock_display;
+	}
+	dsi_panel_acquire_panel_lock(panel);
+	rc = dsi_sfm_host_ready_locked(display);
+	if (rc) {
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=transfer stage=host_ready rc=%d\n", rc);
+		goto unlock_panel;
+	}
+	/* Commit registration precedes state swap on the active MSM path.
+	 * prepare_commit takes display_lock as a barrier before hardware work.
+	 */
+	if (dsi_sfm_diag_guard(msm_sfm_commit_inflight(),
+			       "transfer", "COMMIT_INFLIGHT")) {
+		rc = -EBUSY;
+		goto unlock_panel;
+	}
+	if (index == 16) {
+		rc = dsi_sfm_restore_locked(display);
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=transfer stage=explicit_restore rc=%d\n", rc);
+		goto unlock_panel;
+	}
+	if (dsi_sfm_diag_guard(!READ_ONCE(display->enabled), "transfer", "DISPLAY_DISABLED") ||
+	    dsi_sfm_diag_guard(!panel->sfm_trial_ready, "transfer", "TRIAL_NOT_READY") ||
+	    dsi_sfm_diag_guard(panel->sfm_trial_dirty, "transfer", "TRIAL_DIRTY") ||
+	    dsi_sfm_diag_guard(panel->cur_mode->timing.refresh_rate != 120, "transfer", "BASE_NOT_120") ||
+	    dsi_sfm_diag_guard(READ_ONCE(display->poms_pending), "transfer", "POMS_PENDING") ||
+	    dsi_sfm_diag_guard(READ_ONCE(display->queue_cmd_waits), "transfer", "QUEUE_CMD_WAITS") ||
+	    dsi_sfm_diag_guard(atomic_read(&display->clkrate_change_pending), "transfer", "CLOCK_CHANGE_PENDING") ||
+	    dsi_sfm_diag_guard(READ_ONCE(finger_hbm_flag), "transfer", "FINGER_HBM") ||
+	    dsi_sfm_diag_guard(READ_ONCE(panel_hbm_flag), "transfer", "PANEL_HBM") ||
+	    dsi_sfm_diag_guard(READ_ONCE(panel->fod_ui), "transfer", "FOD_UI") ||
+	    dsi_sfm_diag_guard(READ_ONCE(panel->force_fod_ui), "transfer", "FORCE_FOD_UI") ||
+	    dsi_sfm_diag_guard(panel->bl_config.bl_hbm_level &&
+			       panel->bl_config.bl_level >= panel->bl_config.bl_hbm_level, "transfer", "HBM_BRIGHTNESS")) {
+		rc = -EBUSY;
+		goto unlock_panel;
+	}
+	/* Validate the escape command and readback before the first write. */
+	rc = dsi_sfm_native_cmd_locked(panel, restore_wire, restore);
+	if (rc) {
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=transfer stage=validate_restore rc=%d\n", rc);
+		goto unlock_panel;
+	}
+	rc = dsi_sfm_trial_read_locked(display);
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=transfer stage=pre_read result=%d expected=16\n", rc);
+	if (rc != 16) {
+		rc = rc < 0 ? rc : -EBUSY;
+		goto unlock_panel;
+	}
+	panel->sfm_trial_dirty = true;
+	rc = dsi_sfm_send_locked(display, cmds, n);
+	if (!rc) {
+		rc = dsi_sfm_trial_read_locked(display);
+		PONG_SFM_DIAG("PONG_SFM_DIAG op=transfer stage=post_read result=%d expected=8\n", rc);
+		if (rc == 8 && !dsi_sfm_diag_guard(msm_sfm_commit_inflight(),
+						   "transfer", "COMMIT_AFTER_TX")) {
+			rc = 0;
+			goto unlock_panel;
+		}
+		rc = rc < 0 ? rc : (rc == 8 ? -EBUSY : -EIO);
+	}
+	/* Preserve the original failure even if immediate restoration succeeds. */
+	panel->sfm_trial_ready = false;
+	restore_rc = dsi_sfm_restore_locked(display);
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=transfer stage=restore original_rc=%d restore_rc=%d\n",
+			    rc, restore_rc);
+	if (restore_rc)
+		DSI_ERR("SFM partial TX restore failed: %d\n", restore_rc);
+unlock_panel:
+	dsi_panel_release_panel_lock(panel);
+unlock_display:
+	mutex_unlock(&display->display_lock);
+	PONG_SFM_DIAG("PONG_SFM_DIAG op=transfer index=%d final_rc=%d\n", index, rc);
+	return rc;
+}
+
 
 static ssize_t dsi_host_transfer(struct mipi_dsi_host *host, const struct mipi_dsi_msg *msg)
 {
@@ -7919,6 +8560,7 @@ int dsi_display_set_mode(struct dsi_display *display,
 	}
 
 	mutex_lock(&display->display_lock);
+	dsi_sfm_quiesce(display);
 
 	adj_mode = *mode;
 	timing = adj_mode.timing;
@@ -8773,6 +9415,12 @@ int dsi_display_enable(struct dsi_display *display)
 		return -EINVAL;
 	}
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY);
+	if (pong_ltpo_trial && nt_is_panel_detected(display->panel)) {
+		dsi_panel_acquire_panel_lock(display->panel);
+		display->panel->sfm_full_enable_ok = false;
+		display->panel->sfm_trial_ready = false;
+		dsi_panel_release_panel_lock(display->panel);
+	}
 
 	/*
 	 * Engine states and panel states are populated during splash
@@ -8853,6 +9501,12 @@ int dsi_display_enable(struct dsi_display *display)
 			       display->name, rc);
 			goto error_disable_panel;
 		}
+		if (pong_ltpo_trial && nt_is_panel_detected(display->panel) &&
+		    !display->poms_pending) {
+			dsi_panel_acquire_panel_lock(display->panel);
+			display->panel->sfm_full_enable_ok = true;
+			dsi_panel_release_panel_lock(display->panel);
+		}
 	} else {
 		DSI_ERR("[%s] Invalid configuration\n", display->name);
 		rc = -EINVAL;
@@ -8898,6 +9552,16 @@ int dsi_display_post_enable(struct dsi_display *display)
 		dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_ALL_CLKS, DSI_CLK_OFF);
 
+	if (!rc && !(display->panel->cur_mode->dsi_mode_flags &
+		(DSI_MODE_FLAG_POMS_TO_CMD | DSI_MODE_FLAG_POMS_TO_VID |
+		 DSI_MODE_FLAG_DMS)))
+		dsi_sfm_rearm(display);
+	else if (pong_ltpo_trial && nt_is_panel_detected(display->panel)) {
+		dsi_panel_acquire_panel_lock(display->panel);
+		display->panel->sfm_full_enable_ok = false;
+		display->panel->sfm_trial_ready = false;
+		dsi_panel_release_panel_lock(display->panel);
+	}
 	mutex_unlock(&display->display_lock);
 	return rc;
 }
@@ -8912,6 +9576,7 @@ int dsi_display_pre_disable(struct dsi_display *display)
 	}
 
 	mutex_lock(&display->display_lock);
+	dsi_sfm_quiesce(display);
 
 	/* enable the clk vote for CMD mode panels */
 	if (display->config.panel_mode == DSI_OP_CMD_MODE)
@@ -8975,6 +9640,17 @@ int dsi_display_disable(struct dsi_display *display)
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY);
 	mutex_lock(&display->display_lock);
+	if (pong_ltpo_trial && nt_is_panel_detected(display->panel)) {
+		dsi_panel_acquire_panel_lock(display->panel);
+		if (display->panel->sfm_trial_ready && display->panel->sfm_trial_dirty) {
+			int restore_rc = dsi_sfm_restore_locked(display);
+			if (restore_rc)
+				DSI_ERR("SFM restore before disable failed: %d\n", restore_rc);
+		}
+		display->panel->sfm_full_enable_ok = false;
+		display->panel->sfm_trial_ready = false;
+		dsi_panel_release_panel_lock(display->panel);
+	}
 
 	/* cancel delayed work */
 	if (display->poms_pending &&

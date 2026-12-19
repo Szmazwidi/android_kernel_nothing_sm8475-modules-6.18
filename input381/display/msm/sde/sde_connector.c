@@ -33,10 +33,13 @@ int finger_hbm_flag = 0;
 
 #define PANEL_FEATURE_NODE_FLAG
 #ifdef PANEL_FEATURE_NODE_FLAG
-static struct kobject *k_obj = NULL;
-int panel_feature_node_exist = 0;
+static struct kobject *k_obj;
+/* Serializes publication and teardown, never taken by sysfs callbacks. */
+static DEFINE_MUTEX(panel_feature_lock);
+static DEFINE_MUTEX(panel_hbm_store_lock);
 int panel_hbm_flag = 0;
-struct sde_connector *panel_feature_sde_conn;
+static struct sde_connector *panel_feature_sde_conn;
+static void sde_connector_panel_feature_unregister(struct sde_connector *conn);
 #endif
 
 #define COMMAND_LENGTH_1_BYTE_SEND			44
@@ -171,12 +174,12 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 
 	display->panel->bl_config.real_bl_level = bl_lvl;
 
-	if (finger_hbm_flag) {
+	if (READ_ONCE(finger_hbm_flag)) {
 		SDE_ERROR("update hbm brightness\n");
 		bl_lvl = display->panel->bl_config.bl_hbm_level;
 	}
 
-	if (panel_hbm_flag) {
+	if (READ_ONCE(panel_hbm_flag)) {
 		bl_lvl = display->panel->bl_config.bl_hbm_level;
 	}
 
@@ -297,8 +300,6 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 				    PTR_ERR(c_conn->cdev));
 		c_conn->cdev = NULL;
 	}
-	SDE_INFO("set panel_feature_sde_conn in sde_backlight_setup\n");
-	panel_feature_sde_conn = c_conn;
 done:
 	display_count++;
 
@@ -1038,6 +1039,7 @@ static int _sde_connector_update_finger_hbm_status(
 {
 	bool status;
 	bool finger_hbm_requested;
+	int rc;
 	struct sde_connector *c_conn;
 	struct dsi_display *display;
 
@@ -1057,7 +1059,8 @@ static int _sde_connector_update_finger_hbm_status(
 
 	status = sde_connector_fod_dim_layer_status(c_conn);
 	if (!c_conn->fingerlayer_dirty &&
-			status == dsi_panel_get_fod_ui(display->panel))
+			status == dsi_panel_get_fod_ui(display->panel) &&
+			status == !!READ_ONCE(finger_hbm_flag))
 		return 0;
 
 	if (display->panel->power_mode == SDE_MODE_DPMS_OFF) {
@@ -1074,32 +1077,48 @@ static int _sde_connector_update_finger_hbm_status(
 			display->panel->bl_config.bl_hbm_level)
 		return 0;
 
-	finger_hbm_flag = finger_hbm_requested;
+	WRITE_ONCE(finger_hbm_flag, finger_hbm_requested);
 	SDE_ATRACE_BEGIN("_sde_connector_update_finger_hbm_statuss");
-	if (finger_hbm_flag) {
+	if (READ_ONCE(finger_hbm_flag)) {
 		SDE_DEBUG("open hbm");
 		if ((c_conn->lp_mode == SDE_MODE_DPMS_LP1) ||
 				(c_conn->lp_mode == SDE_MODE_DPMS_LP2)) {
 			mutex_lock(&c_conn->lock);
-			c_conn->ops.set_power(connector, SDE_MODE_DPMS_ON, display);
+			rc = c_conn->ops.set_power(connector, SDE_MODE_DPMS_ON, display);
 			mutex_unlock(&c_conn->lock);
+			if (rc) {
+				SDE_ATRACE_END("_sde_connector_update_finger_hbm_statuss");
+				return rc;
+			}
 			c_conn->last_panel_power_mode = SDE_MODE_DPMS_ON;
 		}
-		sde_backlight_device_update_status(c_conn->bl_device);
+		rc = sde_backlight_device_update_status(c_conn->bl_device);
+		if (rc) {
+			SDE_ATRACE_END("_sde_connector_update_finger_hbm_statuss");
+			return rc;
+		}
 	} else {
 		SDE_DEBUG("close hbm");
-		sde_backlight_device_update_status(c_conn->bl_device);
+		rc = sde_backlight_device_update_status(c_conn->bl_device);
+		if (rc) {
+			SDE_ATRACE_END("_sde_connector_update_finger_hbm_statuss");
+			return rc;
+		}
 		if ((c_conn->lp_mode == SDE_MODE_DPMS_LP1) ||
 				(c_conn->lp_mode == SDE_MODE_DPMS_LP2)) {
 			mutex_lock(&c_conn->lock);
-			c_conn->ops.set_power(connector, c_conn->lp_mode, display);
+			rc = c_conn->ops.set_power(connector, c_conn->lp_mode, display);
 			mutex_unlock(&c_conn->lock);
+			if (rc) {
+				SDE_ATRACE_END("_sde_connector_update_finger_hbm_statuss");
+				return rc;
+			}
 			c_conn->last_panel_power_mode = c_conn->lp_mode;
 		}
 	}
 
 	if (!c_conn->fingerlayer_dirty)
-		dsi_panel_set_fod_ui(display->panel, finger_hbm_flag);
+		dsi_panel_set_fod_ui(display->panel, READ_ONCE(finger_hbm_flag));
 	else
 		c_conn->fingerlayer_dirty = false;
 	SDE_ATRACE_END("_sde_connector_update_finger_hbm_statuss");
@@ -1146,8 +1165,10 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 	 * in pre-kickoff. This flag must be reset at the
 	 * end of display pre-kickoff.
 	 */
-	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
-		display->queue_cmd_waits = true;
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
+		WRITE_ONCE(display->queue_cmd_waits, true);
+		dsi_display_sfm_before_commit(display);
+	}
 
 	rc = _sde_connector_update_dirty_properties(connector);
 	if (rc) {
@@ -1162,8 +1183,10 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 		}
 	}
 
-	if (!c_conn->ops.pre_kickoff)
-		return 0;
+	if (!c_conn->ops.pre_kickoff) {
+		rc = 0;
+		goto end;
+	}
 
 	params.rois = &c_state->rois;
 	params.hdr_meta = &c_state->hdr_meta;
@@ -1172,9 +1195,9 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 
 	rc = c_conn->ops.pre_kickoff(connector, c_conn->display, &params);
 
-	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
-		display->queue_cmd_waits = false;
 end:
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
+		WRITE_ONCE(display->queue_cmd_waits, false);
 	return rc;
 }
 
@@ -1329,6 +1352,9 @@ void sde_connector_destroy(struct drm_connector *connector)
 	}
 
 	c_conn = to_sde_connector(connector);
+
+	/* Drain feature callbacks before tearing down backlight/DSI resources. */
+	sde_connector_panel_feature_unregister(c_conn);
 
 	/* cancel if any pending esd work */
 	sde_connector_schedule_status_work(connector, false);
@@ -2631,166 +2657,332 @@ static const struct file_operations conn_cmd_rx_fops = {
 
 ssize_t nt_tx_cmd(struct sde_connector *c_conn, const char *buf, size_t count)
 {
-	struct sde_vm_ops *vm_ops;
+        struct sde_vm_ops *vm_ops;
+        struct sde_kms *sde_kms;
+        char *input, *token, *input_copy, *input_dup = NULL;
+        const char *delim = " ";
+        char buffer[MAX_CMD_PAYLOAD_SIZE] = {0};
+        int rc = 0, strtoint = 0;
+        u32 buf_size = 0;
+
+        if (!c_conn || !buf || !count)
+                return -EINVAL;
+
+        sde_kms = sde_connector_get_kms(&c_conn->base);
+        if (!sde_kms) {
+                SDE_ERROR("invalid kms\n");
+                return -EINVAL;
+        }
+
+        if (!c_conn->ops.cmd_transfer) {
+                SDE_ERROR("no cmd transfer support for connector name %s\n",
+                                c_conn->name);
+                return -EINVAL;
+        }
+
+        input = kzalloc(count + 1, GFP_KERNEL);
+        if (!input)
+                return -ENOMEM;
+
+        vm_ops = sde_vm_get_ops(sde_kms);
+        sde_vm_lock(sde_kms);
+        if (vm_ops && vm_ops->vm_owns_hw && !vm_ops->vm_owns_hw(sde_kms)) {
+                SDE_ERROR("op not supported due to HW unavailablity\n");
+                rc = -EOPNOTSUPP;
+                goto end;
+        }
+
+        strncpy(input, buf, count);
+        input[count] = '\0';
+
+        SDE_DEBUG("Command requested for transfer to panel: %s\n", input);
+
+        input_copy = kstrdup(input, GFP_KERNEL);
+        if (!input_copy) {
+                rc = -ENOMEM;
+                goto end;
+        }
+
+        input_dup = input_copy;
+        token = strsep(&input_copy, delim);
+        while (token) {
+                rc = kstrtoint(token, 0, &strtoint);
+                if (rc) {
+                        SDE_ERROR("input buffer conversion failed\n");
+                        goto end1;
+                }
+
+                buffer[buf_size++] = (strtoint & 0xff);
+                if (buf_size >= MAX_CMD_PAYLOAD_SIZE) {
+                        SDE_ERROR("buffer size exceeding the limit %d\n",
+                                        MAX_CMD_PAYLOAD_SIZE);
+                        rc = -EFAULT;
+                        goto end1;
+                }
+                token = strsep(&input_copy, delim);
+        }
+        SDE_DEBUG("command packet size in bytes: %u\n", buf_size);
+        if (!buf_size) {
+                rc = -EFAULT;
+                goto end1;
+        }
+
+        mutex_lock(&c_conn->lock);
+        rc = c_conn->ops.cmd_transfer(&c_conn->base, c_conn->display, buffer,
+                        buf_size);
+        c_conn->last_cmd_tx_sts = !rc ? true : false;
+        mutex_unlock(&c_conn->lock);
+
+end1:
+        kfree(input_dup);
+end:
+        sde_vm_unlock(sde_kms);
+        kfree(input);
+        return rc;
+
+}
+
+/* Prepare the entire SFM sequence before taking hardware locks. */
+int nt_sfm_pack_cmds(const char * const *cmds, const size_t *lengths,
+		size_t count, u8 *wire, size_t capacity)
+{
+	size_t i, n = 0, start, expected;
+	char text[50], *cursor, *token;
+	int rc;
+	u8 value;
+
+	if (!cmds || !lengths || !wire || !count || count > 3)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		if (!cmds[i] || (lengths[i] != 44 && lengths[i] != 49) ||
+		    strnlen(cmds[i], lengths[i]) != lengths[i])
+			return -EINVAL;
+		expected = (lengths[i] + 1) / 5;
+		if (capacity - n < expected)
+			return -E2BIG;
+		memcpy(text, cmds[i], lengths[i]);
+		text[lengths[i]] = '\0';
+		cursor = text;
+		start = n;
+		while ((token = strsep(&cursor, " ")) != NULL) {
+			if (n - start >= expected)
+				return -EINVAL;
+			rc = kstrtou8(token, 0, &value);
+			if (rc)
+				return rc;
+			wire[n++] = value;
+		}
+		if (n - start != expected)
+			return -EINVAL;
+	}
+	return n;
+}
+
+int nt_sfm_tx_cmds(struct sde_connector *c_conn, const char * const *cmds,
+		const size_t *lengths, size_t count, int index)
+{
 	struct sde_kms *sde_kms;
-	char *input, *token, *input_copy, *input_dup = NULL;
-	const char *delim = " ";
-	char buffer[MAX_CMD_PAYLOAD_SIZE] = {0};
-	int rc = 0, strtoint = 0;
-	u32 buf_size = 0;
+	struct sde_vm_ops *vm_ops;
+	u8 wire[30];
+	int n, rc;
+
+	if (!c_conn || !c_conn->display)
+		return -ENODEV;
+	if (c_conn->ops.cmd_transfer != dsi_display_cmd_transfer)
+		return -EOPNOTSUPP;
+
+	n = nt_sfm_pack_cmds(cmds, lengths, count, wire, sizeof(wire));
+	if (n < 0)
+		return n;
 
 	sde_kms = sde_connector_get_kms(&c_conn->base);
-	if (!sde_kms) {
-		SDE_ERROR("invalid kms\n");
-		return -EINVAL;
-	}
-
-	if (!c_conn->ops.cmd_transfer) {
-		SDE_ERROR("no cmd transfer support for connector name %s\n",
-				c_conn->name);
-		return -EINVAL;
-	}
-
-	input = kzalloc(count + 1, GFP_KERNEL);
-	if (!input)
-		return -ENOMEM;
+	if (!sde_kms)
+		return -ENODEV;
 
 	vm_ops = sde_vm_get_ops(sde_kms);
 	sde_vm_lock(sde_kms);
 	if (vm_ops && vm_ops->vm_owns_hw && !vm_ops->vm_owns_hw(sde_kms)) {
-		SDE_ERROR("op not supported due to HW unavailablity\n");
 		rc = -EOPNOTSUPP;
-		goto end;
-	}
-
-	strncpy(input, buf, count);
-	input[count] = '\0';
-
-	SDE_DEBUG("Command requested for transfer to panel: %s\n", input);
-
-	input_copy = kstrdup(input, GFP_KERNEL);
-	if (!input_copy) {
-		rc = -ENOMEM;
-		goto end;
-	}
-
-	input_dup = input_copy;
-	token = strsep(&input_copy, delim);
-	while (token) {
-		rc = kstrtoint(token, 0, &strtoint);
-		if (rc) {
-			SDE_ERROR("input buffer conversion failed\n");
-			goto end1;
-		}
-
-		buffer[buf_size++] = (strtoint & 0xff);
-		if (buf_size >= MAX_CMD_PAYLOAD_SIZE) {
-			SDE_ERROR("buffer size exceeding the limit %d\n",
-					MAX_CMD_PAYLOAD_SIZE);
-			rc = -EFAULT;
-			goto end1;
-		}
-		token = strsep(&input_copy, delim);
-	}
-	SDE_DEBUG("command packet size in bytes: %u\n", buf_size);
-	if (!buf_size) {
-		rc = -EFAULT;
-		goto end1;
+		goto unlock_vm;
 	}
 
 	mutex_lock(&c_conn->lock);
-	rc = c_conn->ops.cmd_transfer(&c_conn->base, c_conn->display, buffer,
-			buf_size);
-	c_conn->last_cmd_tx_sts = !rc ? true : false;
+	rc = dsi_display_sfm_transfer(c_conn->display, wire, n, index);
+	c_conn->last_cmd_tx_sts = !rc;
 	mutex_unlock(&c_conn->lock);
 
-	rc = 0;
-end1:
-	kfree(input_dup);
-end:
+unlock_vm:
 	sde_vm_unlock(sde_kms);
-	kfree(input);
 	return rc;
+}
 
+int nt_sfm_readback(struct sde_connector *c_conn, const char * const *cmds,
+		const size_t *lengths, u8 *reg2f, u8 reg6d[2])
+{
+	struct sde_kms *sde_kms;
+	struct sde_vm_ops *vm_ops;
+	u8 wire[18];
+	int n, rc;
+
+	if (!c_conn || !c_conn->display || !reg2f || !reg6d)
+		return -EINVAL;
+	if (c_conn->ops.cmd_receive != dsi_display_cmd_receive)
+		return -EOPNOTSUPP;
+	n = nt_sfm_pack_cmds(cmds, lengths, 2, wire, sizeof(wire));
+	if (n < 0)
+		return n;
+	if (n != (int)sizeof(wire))
+		return -EINVAL;
+	sde_kms = sde_connector_get_kms(&c_conn->base);
+	if (!sde_kms)
+		return -ENODEV;
+	vm_ops = sde_vm_get_ops(sde_kms);
+	sde_vm_lock(sde_kms);
+	if (vm_ops && vm_ops->vm_owns_hw && !vm_ops->vm_owns_hw(sde_kms)) {
+		rc = -EOPNOTSUPP;
+		goto unlock_vm;
+	}
+	mutex_lock(&c_conn->lock);
+	rc = dsi_display_sfm_readback(c_conn->display, wire, n, reg2f, reg6d);
+	mutex_unlock(&c_conn->lock);
+unlock_vm:
+	sde_vm_unlock(sde_kms);
+	return rc;
+}
+
+static ssize_t nt_rx_cmd_common(struct sde_connector *c_conn, const char *buf,
+                size_t count, u8 *response, size_t expected)
+{
+        char *input, *token, *input_copy, *input_dup = NULL;
+        const char *delim = " ";
+        unsigned char buffer[MAX_CMD_PAYLOAD_SIZE] = {0};
+        int rc = 0, strtoint = 0;
+        u32 buf_size = 0;
+        u8 private_rx[MAX_CMD_RECEIVE_SIZE] = {0};
+
+        if (!c_conn || !buf || !count)
+                return -EINVAL;
+        if (response && (!expected || expected > sizeof(private_rx)))
+                return -EINVAL;
+
+        if (!c_conn->ops.cmd_receive) {
+                SDE_ERROR("no cmd receive support for connector name %s\n",
+                                c_conn->name);
+                return -EINVAL;
+        }
+
+        if (!response) {
+                mutex_lock(&c_conn->lock);
+                memset(c_conn->cmd_rx_buf, 0, MAX_CMD_RECEIVE_SIZE);
+                c_conn->rx_len = 0;
+                mutex_unlock(&c_conn->lock);
+        }
+
+        input = kzalloc(count + 1, GFP_KERNEL);
+        if (!input)
+                return -ENOMEM;
+
+        strncpy(input, buf, count);
+        input[count] = '\0';
+
+        SDE_INFO("Command requested for rx from panel: %s\n", input);
+
+        input_copy = kstrdup(input, GFP_KERNEL);
+        if (!input_copy) {
+                rc = -ENOMEM;
+                goto end;
+        }
+
+        input_dup = input_copy;
+        token = strsep(&input_copy, delim);
+        while (token) {
+                rc = kstrtoint(token, 0, &strtoint);
+                if (rc) {
+                        SDE_ERROR("input buffer conversion failed\n");
+                        goto end1;
+                }
+
+                buffer[buf_size++] = (strtoint & 0xff);
+                if (buf_size >= MAX_CMD_PAYLOAD_SIZE) {
+                        SDE_ERROR("buffer size = %d exceeding the limit %d\n",
+                                        buf_size, MAX_CMD_PAYLOAD_SIZE);
+                        rc = -EFAULT;
+                        goto end1;
+                }
+                token = strsep(&input_copy, delim);
+        }
+
+        if (!buffer[0] || buffer[0] > MAX_CMD_RECEIVE_SIZE) {
+                SDE_ERROR("invalid rx length\n");
+                rc = -EFAULT;
+                goto end1;
+        }
+
+        SDE_DEBUG("command packet size in bytes: %u, rx len: %u\n",
+                        buf_size, buffer[0]);
+        if (buf_size < 2 || (response && buffer[0] != expected)) {
+                rc = -EFAULT;
+                goto end1;
+        }
+
+        mutex_lock(&c_conn->lock);
+        if (response) {
+                rc = c_conn->ops.cmd_receive(c_conn->display, buffer + 1,
+                                buf_size - 1, private_rx, buffer[0], NULL);
+                if (rc >= 0) {
+                        if ((size_t)rc != expected)
+                                rc = -EIO;
+                        else {
+                                memcpy(response, private_rx, expected);
+                                rc = 0;
+                        }
+                }
+        } else {
+                rc = c_conn->ops.cmd_receive(c_conn->display, buffer + 1,
+                                buf_size - 1, c_conn->cmd_rx_buf, buffer[0], NULL);
+                if (rc <= 0 || rc > buffer[0]) {
+                        c_conn->rx_len = 0;
+                        if (rc >= 0)
+                                rc = -EIO;
+                } else {
+                        c_conn->rx_len = rc;
+                        rc = 0;
+                }
+        }
+        mutex_unlock(&c_conn->lock);
+end1:
+        kfree(input_dup);
+end:
+        kfree(input);
+        return rc;
 }
 
 ssize_t nt_rx_cmd(struct sde_connector *c_conn, const char *buf, size_t count)
 {
-	char *input, *token, *input_copy, *input_dup = NULL;
-	const char *delim = " ";
-	unsigned char buffer[MAX_CMD_PAYLOAD_SIZE] = {0};
-	int rc = 0, strtoint = 0;
-	u32 buf_size = 0;
+        return nt_rx_cmd_common(c_conn, buf, count, NULL, 0);
+}
 
-	if (!c_conn->ops.cmd_receive) {
-		SDE_ERROR("no cmd receive support for connector name %s\n",
-				c_conn->name);
+/* Exact, caller-owned readback; never consume the shared debugfs buffer. */
+ssize_t nt_rx_cmd_exact(struct sde_connector *c_conn, const char *buf,
+                size_t count, u8 *response, size_t expected)
+{
+	struct sde_kms *sde_kms;
+	struct sde_vm_ops *vm_ops;
+	ssize_t rc;
+
+	if (!c_conn || !response)
 		return -EINVAL;
-	}
-
-	memset(c_conn->cmd_rx_buf, 0x0, MAX_CMD_RECEIVE_SIZE);
-	c_conn->rx_len = 0;
-
-	input = kzalloc(count + 1, GFP_KERNEL);
-	if (!input)
-		return -ENOMEM;
-
-	strncpy(input, buf, count);
-	input[count] = '\0';
-
-	SDE_INFO("Command requested for rx from panel: %s\n", input);
-
-	input_copy = kstrdup(input, GFP_KERNEL);
-	if (!input_copy) {
-		rc = -ENOMEM;
-		goto end;
-	}
-
-	input_dup = input_copy;
-	token = strsep(&input_copy, delim);
-	while (token) {
-		rc = kstrtoint(token, 0, &strtoint);
-		if (rc) {
-			SDE_ERROR("input buffer conversion failed\n");
-			goto end1;
-		}
-
-		buffer[buf_size++] = (strtoint & 0xff);
-		if (buf_size >= MAX_CMD_PAYLOAD_SIZE) {
-			SDE_ERROR("buffer size = %d exceeding the limit %d\n",
-					buf_size, MAX_CMD_PAYLOAD_SIZE);
-			rc = -EFAULT;
-			goto end1;
-		}
-		token = strsep(&input_copy, delim);
-	}
-
-	if (!buffer[0] || buffer[0] > MAX_CMD_RECEIVE_SIZE) {
-		SDE_ERROR("invalid rx length\n");
-		rc = -EFAULT;
-		goto end1;
-	}
-
-	SDE_DEBUG("command packet size in bytes: %u, rx len: %u\n",
-			buf_size, buffer[0]);
-	if (!buf_size) {
-		rc = -EFAULT;
-		goto end1;
-	}
-
-	mutex_lock(&c_conn->lock);
-	c_conn->rx_len = c_conn->ops.cmd_receive(c_conn->display, buffer + 1,
-			buf_size - 1, c_conn->cmd_rx_buf, buffer[0], NULL);
-	mutex_unlock(&c_conn->lock);
-
-	if (c_conn->rx_len <= 0)
-		rc = -EINVAL;
+	sde_kms = sde_connector_get_kms(&c_conn->base);
+	if (!sde_kms)
+		return -ENODEV;
+	vm_ops = sde_vm_get_ops(sde_kms);
+	sde_vm_lock(sde_kms);
+	if (vm_ops && vm_ops->vm_owns_hw && !vm_ops->vm_owns_hw(sde_kms))
+		rc = -EOPNOTSUPP;
 	else
-		rc = 0;
-end1:
-	kfree(input_dup);
-end:
-	kfree(input);
+		rc = nt_rx_cmd_common(c_conn, buf, count, response, expected);
+	sde_vm_unlock(sde_kms);
 	return rc;
 }
 
@@ -3038,93 +3230,106 @@ static ssize_t store_hbm_mode(struct kobject *kobj,struct kobj_attribute *attr,c
 {
 	int rc = 0;
 	unsigned long hbm_mode;
+	int old_hbm;
 	rc = kstrtoul(buf, 0, &hbm_mode);
 
 	if (rc)
 		return rc;
-	if (hbm_mode)
-		panel_hbm_flag = 1;
-	else
-		panel_hbm_flag = 0;
-
-	sde_backlight_device_update_status(panel_feature_sde_conn->bl_device);
-
+	mutex_lock(&panel_hbm_store_lock);
+	old_hbm = READ_ONCE(panel_hbm_flag);
+	WRITE_ONCE(panel_hbm_flag, !!hbm_mode);
+	rc = sde_backlight_device_update_status(panel_feature_sde_conn->bl_device);
+	if (rc < 0)
+		WRITE_ONCE(panel_hbm_flag, old_hbm);
+	mutex_unlock(&panel_hbm_store_lock);
+	if (rc < 0)
+		return rc;
 	return size;
 }
 
 static ssize_t show_hbm_mode(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	return sprintf(buf, "%d\n", panel_hbm_flag);
+	return sprintf(buf, "%d\n", READ_ONCE(panel_hbm_flag));
 }
 
 static ssize_t panel_id1_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	const char *read_id_cmd = "0x01 0x06 0x01 0x00 0x01 0x00 0x00 0x01 0xDA";
-	struct sde_connector *sde_conn = panel_feature_sde_conn;
-	int code_len = 44;
+	u8 response;
+	ssize_t rc;
 
-	nt_rx_cmd(sde_conn, read_id_cmd, code_len);
-
-	return sprintf(buf, "%.2x\n", sde_conn->cmd_rx_buf[0]);
+	rc = nt_rx_cmd_exact(panel_feature_sde_conn, read_id_cmd,
+			strlen(read_id_cmd), &response, 1);
+	if (rc)
+		return rc;
+	return sysfs_emit(buf, "%.2x\n", response);
 }
 
 static ssize_t panel_id2_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	const char *read_id_cmd = "0x01 0x06 0x01 0x00 0x01 0x00 0x00 0x01 0xDB";
-	struct sde_connector *sde_conn = panel_feature_sde_conn;
-	int code_len = 44;
+	u8 response;
+	ssize_t rc;
 
-	nt_rx_cmd(sde_conn, read_id_cmd, code_len);
-
-	return sprintf(buf, "%.2x\n", sde_conn->cmd_rx_buf[0]);
+	rc = nt_rx_cmd_exact(panel_feature_sde_conn, read_id_cmd,
+			strlen(read_id_cmd), &response, 1);
+	if (rc)
+		return rc;
+	return sysfs_emit(buf, "%.2x\n", response);
 }
 
 static ssize_t panel_id3_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	const char *read_id_cmd = "0x01 0x06 0x01 0x00 0x01 0x00 0x00 0x01 0xDC";
-	struct sde_connector *sde_conn = panel_feature_sde_conn;
-	int code_len = 44;
+	u8 response;
+	ssize_t rc;
 
-	nt_rx_cmd(sde_conn, read_id_cmd, code_len);
-
-	return sprintf(buf, "%.2x\n", sde_conn->cmd_rx_buf[0]);
-}
-
-extern int nt_cur_refresh_rate;
-static ssize_t store_skip_frame_mode(struct kobject *kobj,struct kobj_attribute *attr,const char *buf, size_t size)
-{
-	unsigned long refresh_rate_index = 0;
-	int rc = 0;
-
-	rc = kstrtoul(buf, 0, &refresh_rate_index);
+	rc = nt_rx_cmd_exact(panel_feature_sde_conn, read_id_cmd,
+			strlen(read_id_cmd), &response, 1);
 	if (rc)
 		return rc;
+	return sysfs_emit(buf, "%.2x\n", response);
+}
 
-	if (90 == nt_cur_refresh_rate || 60 == nt_cur_refresh_rate) {
-		SDE_ERROR("current refresh rate: %d, set to index %lu failed\n", nt_cur_refresh_rate, refresh_rate_index);
-		return -EINVAL;
-	}
+static ssize_t store_skip_frame_mode(struct kobject *kobj,struct kobj_attribute *attr,const char *buf, size_t size)
+{
+        unsigned long refresh_rate_index = 0;
+        int rc = 0;
 
-	rc = set_refresh_rate(panel_feature_sde_conn, refresh_rate_index);
-	if (rc) {
-		SDE_ERROR("invalid refresh_rate_index, switch failed\n");
-		return -EINVAL;
-	}
+        rc = kstrtoul(buf, 0, &refresh_rate_index);
+        if (rc)
+                return rc;
 
-	SDE_ERROR("set refresh rate, index: %lu\n", refresh_rate_index);
+        if (refresh_rate_index > 16)
+                return -EINVAL;
 
-	return size;
+        /* The locked DSI path checks the actual panel mode and ownership. */
+        if (refresh_rate_index != 8 && refresh_rate_index != 16)
+                return -EOPNOTSUPP;
+
+        rc = set_refresh_rate(panel_feature_sde_conn, refresh_rate_index);
+        if (rc) {
+                SDE_ERROR("refresh rate switch failed: %d\n", rc);
+                return rc;
+        }
+
+        SDE_ERROR("set refresh rate, index: %lu\n", refresh_rate_index);
+
+        return size;
 }
 
 static ssize_t show_skip_frame_mode(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	int refresh_rate_index = 0;
+        int refresh_rate_index = 0;
 
-	refresh_rate_index = get_refresh_rate(panel_feature_sde_conn);
+        refresh_rate_index = get_refresh_rate(panel_feature_sde_conn);
 
-	SDE_ERROR("get refresh rate, index: %d\n", refresh_rate_index);
+        if (refresh_rate_index < 0)
+                return refresh_rate_index;
 
-	return sprintf(buf, "%d\n", refresh_rate_index);
+        SDE_ERROR("get refresh rate, index: %d\n", refresh_rate_index);
+
+        return sprintf(buf, "%d\n", refresh_rate_index);
 }
 
 static struct kobj_attribute hbm_mode_attribute = __ATTR(hbm_mode, S_IRUGO | S_IWUSR, show_hbm_mode, store_hbm_mode);
@@ -3238,21 +3443,71 @@ static int sde_connector_init_debugfs(struct drm_connector *connector)
 }
 #endif /* CONFIG_DEBUG_FS */
 
-int nt_is_panel_detected(void);
-static int sde_connector_late_register(struct drm_connector *connector)
+static int sde_connector_panel_feature_register(struct sde_connector *conn)
 {
-	if (!panel_feature_node_exist && nt_is_panel_detected()) {
-		k_obj = kobject_create_and_add("panel_feature", NULL);
-		if (sysfs_create_group(k_obj, &panel_feature_attr_group))
-			pr_err("panel_feature_attr_group error!\n");
-		panel_feature_node_exist = 1;
+	struct dsi_display *display;
+	int rc = 0;
+
+	if (!conn || conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+	    !conn->bl_device || conn->ops.cmd_transfer != dsi_display_cmd_transfer)
+		return 0;
+	display = conn->display;
+	if (!display || !nt_is_panel_detected(display->panel))
+		return 0;
+
+	mutex_lock(&panel_feature_lock);
+	if (panel_feature_sde_conn)
+		goto unlock;
+	k_obj = kobject_create_and_add("panel_feature", NULL);
+	if (!k_obj) {
+		rc = -ENOMEM;
+		goto unlock;
 	}
 
-	return sde_connector_init_debugfs(connector);
+	/* Publish before creating files; callbacks may start immediately. */
+	panel_feature_sde_conn = conn;
+	rc = sysfs_create_group(k_obj, &panel_feature_attr_group);
+	if (rc) {
+		panel_feature_sde_conn = NULL;
+		kobject_put(k_obj);
+		k_obj = NULL;
+	}
+unlock:
+	mutex_unlock(&panel_feature_lock);
+	return rc;
+}
+
+static void sde_connector_panel_feature_unregister(struct sde_connector *conn)
+{
+	mutex_lock(&panel_feature_lock);
+	if (panel_feature_sde_conn == conn && k_obj) {
+		/* kernfs removal drains active callbacks before we clear the owner. */
+		sysfs_remove_group(k_obj, &panel_feature_attr_group);
+		panel_feature_sde_conn = NULL;
+		WRITE_ONCE(panel_hbm_flag, 0);
+		kobject_put(k_obj);
+		k_obj = NULL;
+	}
+	mutex_unlock(&panel_feature_lock);
+}
+
+static int sde_connector_late_register(struct drm_connector *connector)
+{
+	int rc;
+
+	rc = sde_connector_init_debugfs(connector);
+	if (rc)
+		return rc;
+	rc = sde_connector_panel_feature_register(to_sde_connector(connector));
+	if (rc)
+		SDE_ERROR("panel feature registration failed: %d\n", rc);
+	/* The optional feature must not prevent ordinary display registration. */
+	return 0;
 }
 
 static void sde_connector_early_unregister(struct drm_connector *connector)
 {
+	sde_connector_panel_feature_unregister(to_sde_connector(connector));
 	/* debugfs under connector->debugfs are deleted by drm_debugfs */
 }
 

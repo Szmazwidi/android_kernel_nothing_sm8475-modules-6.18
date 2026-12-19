@@ -49,6 +49,8 @@
 #define DSI_CTRL_CMD_ASYNC_WAIT 0x200
 #define DSI_CTRL_CMD_SUBLINK0 0x400
 #define DSI_CTRL_CMD_SUBLINK1 0x800
+/* Internal: synchronous, non-batched SFM transfers must report errors. */
+#define DSI_CTRL_CMD_STRICT_COMPLETION 0x1000
 
 /* DSI embedded mode fifo size
  * If the command is greater than 256 bytes it is sent in non-embedded mode.
@@ -640,7 +642,7 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd);
  * scheduled on the same thread or queued.
  *
  */
-void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags);
+int dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags);
 
 /**
  * dsi_ctrl_cmd_tx_trigger() - Trigger a deferred command.

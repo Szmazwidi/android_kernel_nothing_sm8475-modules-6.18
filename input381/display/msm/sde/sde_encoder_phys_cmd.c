@@ -852,8 +852,6 @@ static int _sde_encoder_phys_cmd_handle_framedone_timeout(
 			frame_event);
 
 	/* check if panel is still sending TE signal or not */
-	pr_info_ratelimited("PONG_PANEL_TIMEOUT source=framedone encoder=%u pending=%d\n",
-			    DRMID(phys_enc->parent), pending_kickoff_cnt);
 	if (sde_connector_esd_status(phys_enc->connector))
 		goto exit;
 
@@ -1980,13 +1978,27 @@ static int _sde_encoder_phys_cmd_wait_for_wr_ptr(
 
 	if (ret == -ETIMEDOUT) {
 		struct sde_hw_ctl *ctl = phys_enc->hw_ctl;
+		struct sde_encoder_phys_cmd_te_timestamp *last;
+		s64 rd_us = -1;
+		int start = -1;
 
-		if (ctl && ctl->ops.get_start_state)
-			frame_pending = ctl->ops.get_start_state(ctl);
+		if (ctl && ctl->ops.get_start_state) {
+			start = ctl->ops.get_start_state(ctl);
+			frame_pending = start;
+		}
 
-		pr_info_ratelimited("PONG_PANEL_TIMEOUT source=wrptr encoder=%u frame_pending=%d retire_pending=%d\n",
-				    DRMID(phys_enc->parent), frame_pending,
-				    atomic_read(&phys_enc->pending_retire_fence_cnt));
+		/* Sample the existing read-pointer history before the ESD fallback. */
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		if (!list_empty(&cmd_enc->te_timestamp_list)) {
+			last = list_last_entry(&cmd_enc->te_timestamp_list,
+					       struct sde_encoder_phys_cmd_te_timestamp, list);
+			rd_us = ktime_to_us(last->timestamp);
+		}
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+		pr_info_once("PONG_WRPTR timeout ctl=%d retire=%d kick=%d rd_us=%lld ms=%d\n",
+			     start, atomic_read(&phys_enc->pending_retire_fence_cnt),
+			     atomic_read(&phys_enc->pending_kickoff_cnt), rd_us, timeout_ms);
+
 		ret = (frame_pending || sde_connector_esd_status(phys_enc->connector)) ? ret : 0;
 
 		/*
@@ -2016,6 +2028,9 @@ static int _sde_encoder_phys_cmd_wait_for_wr_ptr(
 			sde_encoder_helper_hw_fence_sw_override(phys_enc, ctl);
 	}
 
+	pr_info_once("PONG_WRPTR first_exit rc=%d retire=%d kick=%d\n", ret,
+		     atomic_read(&phys_enc->pending_retire_fence_cnt),
+		     atomic_read(&phys_enc->pending_kickoff_cnt));
 	cmd_enc->wr_ptr_wait_success = (ret == 0) ? true : false;
 	return ret;
 }

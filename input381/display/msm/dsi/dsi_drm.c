@@ -263,7 +263,7 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 		       c_bridge->id, rc);
 
 	if (display)
-		display->enabled = true;
+		WRITE_ONCE(display->enabled, true);
 
 	if (display && display->drm_conn) {
 		sde_connector_helper_bridge_enable(display->drm_conn);
@@ -289,7 +289,7 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 	display = c_bridge->display;
 
 	if (display)
-		display->enabled = false;
+		WRITE_ONCE(display->enabled, false);
 
 	if (display && display->drm_conn) {
 		conn_state = to_sde_connector_state(display->drm_conn->state);

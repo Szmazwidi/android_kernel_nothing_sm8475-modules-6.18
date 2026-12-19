@@ -41,7 +41,6 @@
 #define RSCC_MODE_THRESHOLD_TIME_US 40
 #define DCS_COMMAND_THRESHOLD_TIME_US 40
 
-struct dsi_panel *nt_panel = NULL;
 
 static void dsi_dce_prepare_pps_header(char *buf, u32 pps_delay_ms)
 {
@@ -793,12 +792,12 @@ static int dsi_panel_pwm_register(struct dsi_panel *panel)
 
 bool dsi_panel_get_fod_ui(struct dsi_panel *panel)
 {
-	return panel->fod_ui;
+	return READ_ONCE(panel->fod_ui);
 }
 
 void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status)
 {
-	panel->fod_ui = status;
+	WRITE_ONCE(panel->fod_ui, status);
 
 	sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
 }
@@ -2022,7 +2021,7 @@ int dsi_panel_get_cmd_pkt_count(const char *data, u32 length, u32 *cnt)
 
 	while (length >= cmd_set_min_size) {
 		packet_length = cmd_set_min_size;
-		tmp = ((data[5] << 8) | (data[6]));
+		tmp = ((u32)(u8)data[5] << 8) | (u8)data[6];
 		packet_length += tmp;
 		if (packet_length > length) {
 			DSI_ERR("format error\n");
@@ -2049,12 +2048,22 @@ int dsi_panel_create_cmd_packets(const char *data,
 	for (i = 0; i < count; i++) {
 		u32 size;
 
+		if (length < 7) {
+			rc = -EINVAL;
+			goto error_free_payloads;
+		}
+		size = ((u32)(u8)data[5] << 8) | (u8)data[6];
+		if (size > length - 7) {
+			rc = -EINVAL;
+			goto error_free_payloads;
+		}
+
 		cmd[i].msg.type = data[0];
 		cmd[i].msg.channel = data[2];
 		cmd[i].msg.flags |= data[3];
 		cmd[i].ctrl = 0;
 		cmd[i].post_wait_ms = data[4];
-		cmd[i].msg.tx_len = ((data[5] << 8) | (data[6]));
+		cmd[i].msg.tx_len = size;
 
 		if (cmd[i].msg.flags & MIPI_DSI_MSG_BATCH_COMMAND)
 			cmd[i].last_command = false;
@@ -2073,14 +2082,16 @@ int dsi_panel_create_cmd_packets(const char *data,
 			payload[j] = data[7 + j];
 
 		cmd[i].msg.tx_buf = payload;
-		data += (7 + cmd[i].msg.tx_len);
+		length -= 7 + cmd[i].msg.tx_len;
+		data += 7 + cmd[i].msg.tx_len;
 	}
 
 	return rc;
 error_free_payloads:
-	for (i = i - 1; i >= 0; i--) {
-		cmd--;
-		kfree(cmd->msg.tx_buf);
+	while (i > 0) {
+		i--;
+		kfree(cmd[i].msg.tx_buf);
+		cmd[i].msg.tx_buf = NULL;
 	}
 
 	return rc;
@@ -3794,21 +3805,21 @@ static void dsi_panel_setup_vm_ops(struct dsi_panel *panel, bool trusted_vm_env)
 	}
 }
 
-int nt_is_panel_detected(void);
-
-int nt_is_panel_detected(void)
+bool nt_is_panel_detected(const struct dsi_panel *panel)
 {
-	int rc = 0;
-	if (nt_panel) {
-		if (!strcmp(nt_panel->name, "nt37705 amoled fhd+ 120hz cmd mode dsi visionox panel")) {
-			DSI_INFO("panel name detected\n");
-			rc = 1;
-		}
-	} else {
-		DSI_ERR("panel name is not detect\n");
-	}
+	return panel && panel->name &&
+		!strcmp(panel->name, "nt37705 amoled fhd+ 120hz cmd mode dsi visionox panel");
+}
 
-	return rc;
+static void nt_panel_free_sfm_cmds(struct dsi_panel *panel)
+{
+	int i;
+
+	for (i = DSI_CMD_SET_FRAME; i < DSI_CMD_SFM_MAX; i++) {
+		kfree(panel->nt_cmd_sets[i].cmds);
+		panel->nt_cmd_sets[i].cmds = NULL;
+		panel->nt_cmd_sets[i].count = 0;
+	}
 }
 
 static ssize_t sysfs_fod_ui_read(struct device *dev,
@@ -4115,8 +4126,7 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	if (rc)
 		DSI_DEBUG("failed to parse esd config, rc=%d\n", rc);
 
-	if (!strcmp(panel->name, "nt37705 amoled fhd+ 120hz cmd mode dsi visionox panel")) {
-		nt_panel = panel;
+	if (nt_is_panel_detected(panel)) {
 		rc = nt_display_parse_switch_cmds(panel);
 		if (rc)
 			DSI_DEBUG("failed to parse switch cmds, rc=%d\n", rc);
@@ -4145,6 +4155,7 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 
 	return panel;
 error:
+	nt_panel_free_sfm_cmds(panel);
 	kfree(panel);
 	return ERR_PTR(rc);
 }
@@ -4159,6 +4170,7 @@ void dsi_panel_put(struct dsi_panel *panel)
 	dsi_panel_esd_config_deinit(&panel->esd_config);
 
 	kfree(panel->avr_caps.avr_step_fps_list);
+	nt_panel_free_sfm_cmds(panel);
 	kfree(panel);
 }
 
@@ -4849,8 +4861,8 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmd, rc=%d, lp1_cmd_flag = %d\n",
 		       panel->name, rc, lp1_cmd_flag);
 
-	if (finger_hbm_flag == 1) {
-		finger_hbm_flag = 0;
+	if (READ_ONCE(finger_hbm_flag) == 1) {
+		WRITE_ONCE(finger_hbm_flag, 0);
 	}
 
 exit:
@@ -4876,8 +4888,8 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP2 cmd, rc=%d\n",
 		       panel->name, rc);
 
-	if (finger_hbm_flag == 1) {
-		finger_hbm_flag = 0;
+	if (READ_ONCE(finger_hbm_flag) == 1) {
+		WRITE_ONCE(finger_hbm_flag, 0);
 	}
 
 exit:
@@ -5351,11 +5363,13 @@ int dsi_panel_disable(struct dsi_panel *panel)
 			rc = 0;
 		}
 	}
+	panel->sfm_full_enable_ok = false;
+	panel->sfm_trial_ready = false;
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 
-	if (finger_hbm_flag == 1) {
-		finger_hbm_flag = 0;
+	if (READ_ONCE(finger_hbm_flag) == 1) {
+		WRITE_ONCE(finger_hbm_flag, 0);
 	}
 
 	mutex_unlock(&panel->panel_lock);
