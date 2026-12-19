@@ -8,6 +8,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
+#include <linux/file.h>
 #include <linux/idr.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -53,6 +54,13 @@ struct fastrpc_common {
 
 /* Global fastrpc driver object */
 struct fastrpc_common g_frpc;
+
+#define FASTRPC_CDSP_CAP_TIMEOUT_MS 5000
+
+static bool cdsp_cap_timeout;
+module_param(cdsp_cap_timeout, bool, 0444);
+MODULE_PARM_DESC(cdsp_cap_timeout, "Bound the caller wait for CDSP capability RPCs");
+static struct workqueue_struct *fastrpc_cdsp_cap_wq;
 
 static inline int64_t getnstimediff(struct timespec64 *start)
 {
@@ -4469,23 +4477,12 @@ static int fastrpc_get_info_from_dsp(struct fastrpc_user *fl, uint32_t *dsp_attr
 	return fastrpc_internal_invoke(fl, KERNEL_MSG_WITH_ZERO_PID, &ioctl);
 }
 
-static int fastrpc_get_info_from_kernel(struct fastrpc_ioctl_capability *cap,
-					struct fastrpc_user *fl)
+static int fastrpc_cache_dsp_attributes(struct fastrpc_user *fl, u32 domain)
 {
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
-	uint32_t attribute_id = cap->attribute_id;
-	uint32_t *dsp_attributes;
+	u32 *dsp_attributes;
 	unsigned long flags;
-	uint32_t domain = cap->domain;
 	int err;
-
-	spin_lock_irqsave(&cctx->lock, flags);
-	/* check if we already have queried dsp for attributes */
-	if (cctx->valid_attributes) {
-		spin_unlock_irqrestore(&cctx->lock, flags);
-		goto done;
-	}
-	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	dsp_attributes = kzalloc(FASTRPC_MAX_DSP_ATTRIBUTES_LEN, GFP_KERNEL);
 	if (!dsp_attributes)
@@ -4494,27 +4491,167 @@ static int fastrpc_get_info_from_kernel(struct fastrpc_ioctl_capability *cap,
 	err = fastrpc_get_info_from_dsp(fl, dsp_attributes, FASTRPC_MAX_DSP_ATTRIBUTES);
 	if (err == DSP_UNSUPPORTED_API) {
 		dev_info(cctx->dev,
-			 "Warning: DSP capabilities not supported on domain: %d\n", domain);
-		kfree(dsp_attributes);
-		return -EOPNOTSUPP;
+			 "Warning: DSP capabilities not supported on domain: %u\n",
+			 domain);
+		err = -EOPNOTSUPP;
 	} else if (err) {
 		dev_dbg(cctx->dev, "Failed to get dsp information err: %d\n", err);
-		kfree(dsp_attributes);
+	} else {
+		spin_lock_irqsave(&cctx->lock, flags);
+		memcpy(cctx->dsp_attributes, dsp_attributes, FASTRPC_MAX_DSP_ATTRIBUTES_LEN);
+		cctx->valid_attributes = true;
+		spin_unlock_irqrestore(&cctx->lock, flags);
+	}
+
+	kfree(dsp_attributes);
+	return err;
+}
+
+/* Use private storage to keep the gendwarfksyms type graph unchanged. */
+static LIST_HEAD(fastrpc_cdsp_cap_queries);
+static DEFINE_SPINLOCK(fastrpc_cdsp_cap_lock);
+
+struct fastrpc_cdsp_cap_query {
+	struct list_head node;
+	struct fastrpc_channel_ctx *channel;
+	struct work_struct work;
+	struct completion done;
+	struct kref ref;
+	struct file *file;
+	int result;
+};
+
+static void fastrpc_cdsp_cap_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct fastrpc_cdsp_cap_query, ref));
+}
+
+static void fastrpc_cdsp_cap_worker(struct work_struct *work)
+{
+	struct fastrpc_cdsp_cap_query *query =
+		container_of(work, struct fastrpc_cdsp_cap_query, work);
+	struct file *file = query->file;
+	struct fastrpc_user *fl = file->private_data;
+	struct fastrpc_channel_ctx *cctx = query->channel;
+	unsigned long flags;
+	int err;
+
+	err = fastrpc_cache_dsp_attributes(fl, cctx->domain_id);
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	query->result = atomic_read(&cctx->teardown) ? -EPIPE : err;
+	spin_lock(&fastrpc_cdsp_cap_lock);
+	list_del(&query->node);
+	spin_unlock(&fastrpc_cdsp_cap_lock);
+	fastrpc_channel_update_invoke_cnt(cctx, false);
+	complete_all(&query->done);
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	kref_put(&query->ref, fastrpc_cdsp_cap_free);
+	fput(file);
+}
+
+static struct fastrpc_cdsp_cap_query *
+fastrpc_cdsp_cap_find(struct fastrpc_channel_ctx *cctx)
+{
+	struct fastrpc_cdsp_cap_query *query;
+
+	list_for_each_entry(query, &fastrpc_cdsp_cap_queries, node)
+		if (query->channel == cctx)
+			return query;
+	return NULL;
+}
+
+static int fastrpc_cdsp_cap_wait(struct file *file)
+{
+	struct fastrpc_user *fl = file->private_data;
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct fastrpc_cdsp_cap_query *query, *new_query;
+	unsigned long flags;
+	int err;
+
+	new_query = kzalloc(sizeof(*new_query), GFP_KERNEL);
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	if (atomic_read(&cctx->teardown) || cctx->valid_attributes) {
+		err = atomic_read(&cctx->teardown) ? -EPIPE : 0;
+		spin_unlock_irqrestore(&cctx->lock, flags);
+		kfree(new_query);
 		return err;
 	}
 
-	spin_lock_irqsave(&cctx->lock, flags);
-	memcpy(cctx->dsp_attributes, dsp_attributes, FASTRPC_MAX_DSP_ATTRIBUTES_LEN);
-	cctx->valid_attributes = true;
+	/* Take the private-list lock only while holding the channel lock. */
+	spin_lock(&fastrpc_cdsp_cap_lock);
+	query = fastrpc_cdsp_cap_find(cctx);
+	if (query) {
+		kref_get(&query->ref);
+	} else {
+		if (!new_query) {
+			spin_unlock(&fastrpc_cdsp_cap_lock);
+			spin_unlock_irqrestore(&cctx->lock, flags);
+			return -ENOMEM;
+		}
+		query = new_query;
+		new_query = NULL;
+		init_completion(&query->done);
+		INIT_WORK(&query->work, fastrpc_cdsp_cap_worker);
+		kref_init(&query->ref);
+		kref_get(&query->ref);
+		query->file = get_file(file);
+		/*
+		 * The worker owns a file reference and an SSR invocation count.
+		 * A caller timeout drops only the caller's reference: the normal
+		 * invoke path still owns DMA until a reply or channel teardown.
+		 */
+		fastrpc_channel_update_invoke_cnt(cctx, true);
+		query->channel = cctx;
+		list_add(&query->node, &fastrpc_cdsp_cap_queries);
+		queue_work(fastrpc_cdsp_cap_wq, &query->work);
+	}
+	spin_unlock(&fastrpc_cdsp_cap_lock);
 	spin_unlock_irqrestore(&cctx->lock, flags);
-	kfree(dsp_attributes);
-done:
-	cap->capability = cctx->dsp_attributes[attribute_id];
+	kfree(new_query);
+
+	if (wait_for_completion_timeout(&query->done,
+			msecs_to_jiffies(FASTRPC_CDSP_CAP_TIMEOUT_MS)))
+		err = query->result;
+	else
+		err = -ETIMEDOUT;
+	kref_put(&query->ref, fastrpc_cdsp_cap_free);
+	return err;
+}
+
+static int fastrpc_get_info_from_kernel(struct fastrpc_ioctl_capability *cap,
+				       struct file *file)
+{
+	struct fastrpc_user *fl = file->private_data;
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	unsigned long flags;
+	bool cached;
+	int err = 0;
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	cached = cctx->valid_attributes;
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	if (!cached) {
+		if (cdsp_cap_timeout && cctx->domain_id == CDSP_DOMAIN_ID)
+			err = fastrpc_cdsp_cap_wait(file);
+		else
+			err = fastrpc_cache_dsp_attributes(fl, cap->domain);
+		if (err)
+			return err;
+	}
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	cap->capability = cctx->dsp_attributes[cap->attribute_id];
+	spin_unlock_irqrestore(&cctx->lock, flags);
 	return 0;
 }
 
-static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
+static int fastrpc_get_dsp_info(struct file *file, char __user *argp)
 {
+	struct fastrpc_user *fl = file->private_data;
 	struct fastrpc_ioctl_capability cap = {0};
 	int err = 0;
 
@@ -4540,7 +4677,7 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 		return -EOVERFLOW;
 	}
 
-	err = fastrpc_get_info_from_kernel(&cap, fl);
+	err = fastrpc_get_info_from_kernel(&cap, file);
 	if (err)
 		return err;
 
@@ -5146,7 +5283,7 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 		err = fastrpc_req_mem_unmap(fl, argp);
 		break;
 	case FASTRPC_IOCTL_GET_DSP_INFO:
-		err = fastrpc_get_dsp_info(fl, argp);
+		err = fastrpc_get_dsp_info(file, argp);
 		break;
 	default:
 		err = -ENOTTY;
@@ -5763,6 +5900,7 @@ static void fastrpc_pdr_cb(int state, char *service_path, void *priv)
 }
 
 static const struct file_operations fastrpc_fops = {
+	.owner = THIS_MODULE,
 	.open = fastrpc_device_open,
 	.release = fastrpc_device_release,
 	.unlocked_ioctl = fastrpc_device_ioctl,
@@ -6336,17 +6474,22 @@ static int fastrpc_init(void)
 #endif
 
 	spin_lock_init(&g_frpc.glock);
+	if (cdsp_cap_timeout) {
+		fastrpc_cdsp_cap_wq = alloc_workqueue("fastrpc_cdsp_cap", WQ_UNBOUND, 0);
+		if (!fastrpc_cdsp_cap_wq)
+			return -ENOMEM;
+	}
 	ret = platform_driver_register(&fastrpc_cb_driver);
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register cb driver\n");
-		return ret;
+		goto destroy_cap_wq;
 	}
 
 	ret = fastrpc_transport_init();
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register rpmsg driver\n");
 		platform_driver_unregister(&fastrpc_cb_driver);
-		return ret;
+		goto destroy_cap_wq;
 	}
 #ifdef CONFIG_DEBUG_FS
 	debugfs_root = debugfs_create_dir("fastrpc", NULL);
@@ -6359,11 +6502,19 @@ static int fastrpc_init(void)
 	g_frpc.debugfs_root = debugfs_root;
 #endif
 	return 0;
+
+destroy_cap_wq:
+	if (fastrpc_cdsp_cap_wq)
+		destroy_workqueue(fastrpc_cdsp_cap_wq);
+	return ret;
 }
 module_init(fastrpc_init);
 
 static void fastrpc_exit(void)
 {
+	/* Open files pin this module until the worker has dropped its file. */
+	if (fastrpc_cdsp_cap_wq)
+		destroy_workqueue(fastrpc_cdsp_cap_wq);
 	platform_driver_unregister(&fastrpc_cb_driver);
 	fastrpc_transport_deinit();
 #ifdef CONFIG_DEBUG_FS
