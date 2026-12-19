@@ -1,4 +1,20 @@
-# Nothing Phone (2) — Android 17 / Linux 6.18.66 modules
+# Nothing Phone (2) · 6.18.66 modules · LineageOS 24.0
+
+The NXP175 history is retained. The next two driver changes import the
+14 matched panel inputs and the three Goodix SPI files used to assemble
+the Goodix195 bank. [File digests](docs/pong-618-inputs.json) refer to
+source code. The comparison covers these inputs only. Other build overlays,
+firmware, signed modules and the signing environment are separate.
+
+A status read with a short reply now fails. A WR_PTR timeout and subsequent
+panel reset can still occur during boot. The change does not qualify every
+display mode or resolve the intermittent blackout.
+
+Use the same branch in [kernel](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/pong-a17-6.18.66-lineage)
+and [device](https://github.com/Szmazwidi/android_device_nothing_Pong/tree/pong-a17-6.18.66-lineage).
+
+## Earlier integration and credits
+
 
 [Szmazwidi](https://github.com/Szmazwidi) maintains and co-develops the Pong
 port with OpenAI Codex. Szmazwidi provided the integration baseline, operated
