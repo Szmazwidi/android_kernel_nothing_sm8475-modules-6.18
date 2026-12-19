@@ -2,17 +2,23 @@ name: CLG74 6.18.63 source-lock preflight
 on:
   push:
     branches:
-      - pong-a17-6.18.63-prep
+      - pong-a17-6.18.66-lineage
     paths:
       - tools/pong618-63-source-lock.py
+      - tools/pong618-63-build-preflight.py
+      - docs/manifest/pong618-6.18.60-community.xml
+      - docs/pong618-6.18.63-source-pin.json
       - docs/manifest/pong618-6.18.63-community-clg74.xml
       - docs/build-reference-6.18.63-community-clg74.json
       - .github/workflows/pong618-63-source-lock.yml
   pull_request:
     branches:
-      - pong-a17-6.18.60-community-clg74
+      - pong-a17-6.18.66-lineage
     paths:
       - tools/pong618-63-source-lock.py
+      - tools/pong618-63-build-preflight.py
+      - docs/manifest/pong618-6.18.60-community.xml
+      - docs/pong618-6.18.63-source-pin.json
       - docs/manifest/pong618-6.18.63-community-clg74.xml
       - docs/build-reference-6.18.63-community-clg74.json
       - .github/workflows/pong618-63-source-lock.yml
@@ -25,10 +31,9 @@ jobs:
       contents: read
     timeout-minutes: 10
     steps:
-      - name: Checkout exact CLG74 preparation branch
+      - name: Check out the revision selected by the event
         uses: actions/checkout@v4
         with:
-          ref: pong-a17-6.18.63-prep
           persist-credentials: false
       - name: Syntax check source-lock, build-release and 6.18.63 preflight
         shell: bash
@@ -37,10 +42,13 @@ jobs:
           python3 -m py_compile tools/pong618-63-source-lock.py tools/pong618-63-build-preflight.py
           bash -n tools/build-release.sh
           python3 - <<'PY'
-          from importlib.machinery import SourceFileLoader
-          mod=SourceFileLoader("pong63_preflight","tools/pong618-63-build-preflight.py").load_module()
+          import json, runpy
+          from types import SimpleNamespace
+          mod = SimpleNamespace(**runpy.run_path("tools/pong618-63-build-preflight.py"))
           assert mod.kernel_version("VERSION = 6\nPATCHLEVEL = 18\nSUBLEVEL = 63\n")=="6.18.63"
-          assert mod.EXPECTED_KERNEL=="afb821156627c8d10827ef8f01a4c302cef8e1b3"
+          pin = json.loads((mod.SOURCE_PINS / "pong618-6.18.63-source-pin.json").read_text())
+          assert pin["kernel_revision"] == "7c870eb605a7e2b767b3e52f86ea1e0d7bc897f9"
+          # The earlier CLG74 candidate has its own exact pins checked below.
           assert mod.EXPECTED_COUNTS=={"gki":84,"vendor":209,"total":293,"first_stage":100}
           print("STATIC_PREFLIGHT_SCRIPT_TEST=PASS")
           PY

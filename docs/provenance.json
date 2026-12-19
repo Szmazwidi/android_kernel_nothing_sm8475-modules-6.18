@@ -15443,8 +15443,8 @@
     "docs/manifest/pong618-6.18.60.xml": {
       "status": "LOCAL_INTEGRATION",
       "attribution": "Release integration/documentation; no claim of original upstream driver authorship",
-      "sha256": "6010de0aac6a753fee8cfd08c0b2daf5c1d19da6c03a8c93d824eb22d44fa858",
-      "previous_recorded_sha256": "5293d6f34161c55f2d6fdff674f14f923f9fb01ff07cf8bc4c9ed576fdc7810a"
+      "sha256": "6ff1cbe9581b76cebbe41c8d236b687c46614132f3da4298de00c594879c3ae1",
+      "previous_recorded_sha256": "6010de0aac6a753fee8cfd08c0b2daf5c1d19da6c03a8c93d824eb22d44fa858"
     },
     "docs/provenance-guide.md": {
       "status": "LOCAL_INTEGRATION",
