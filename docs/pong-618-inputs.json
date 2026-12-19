@@ -1,10 +1,15 @@
 {
-  "goodix194": {
-    "input381/input381/goodix/goodix_brl_spi.c": "66ab0ffcb780b5e160692c21d9fdad2ae07db16e2671066cd64bb80beb219e31",
-    "input381/input381/goodix/goodix_ts_core.c": "fed51fec815b07c46c1d2c3f87bbbc6fb45aacdeb6c5d0e0be2a00982f250791",
-    "input381/input381/goodix/goodix_ts_core.h": "aab5d3207a47164f49b95a6b351942d479495d407b65668306cd563a42e89ee4"
-  },
-  "panel178": {
+  "display_build_overlays": {
+    "av580/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c": "7e94bc6a3e41af8edecb83d074e0b1a3f135537e8966f4ce07d4a0b083ba1166",
+    "btCLS33/pwr/btpower.c": "cd0149cd75c2ee7bd85f317f20ea208be6c654d7c9b0ea3d66b166cd73aa87ad",
+    "cfg468/wireless/core.c": "99a9cf27a966b19588eec352cfca51d36e63c34af368d8458a51a4cc35bb6d32",
+    "cfg468/wireless/sysfs.c": "ea45c3bd8608175a6e2832c1e3781ee856b81952a9f540536b0a7e8e9322cff2",
+    "cnssCLS32/drivers/net/wireless/cnss2/power.c": "37ff36ac04b52d370d3f9f30a3b9def6d153e08c0fa2ba589ccb078aee35de52",
+    "frpcLegacyCLS10/src/adsprpc.c": "679cab528e8ab3bbcb53c8e0d9d748f52499594453972383b01d2ba096e3ed06",
+    "frpcNativeCLS10/dsp/dsp/fastrpc.c": "5d81f439938c0f3d70981aaff26d539ac160d56c740e6dbcc1385eae4b3a69fc",
+    "glyphCLS19/leds-aw20036.c": "887fc8e5b46577964a07e352650887b795a0ee7c0eafdac74500f7ff4573dd7a",
+    "glyphCLS19/leds-aw20036.h": "8fc838b4ec691c7a932574119f2790607342aac67935cb1c214ce24b29035c61",
+    "heaps269/heaps/qcom_dt_parser.c": "2bfc3d9de26eea6c47b63521b29195eac27d50de36b181013ca36a5ea19e3642",
     "input381/display/msm/dsi/dsi_ctrl.c": "704fcd848b5bff338a7963b03e912a8907cffd105c897e3c6f04e9acd4ac9f71",
     "input381/display/msm/dsi/dsi_ctrl.h": "bee9b216891e055849ae8906f9400c4812a8a0f9a51cd9c83674f0af1425b4ea",
     "input381/display/msm/dsi/dsi_display.c": "5e4b441f599431a3b583964cce00818f907c5797c98f1823a9531f4900d4bf78",
@@ -18,6 +23,36 @@
     "input381/display/msm/sde/sde_connector.c": "2e61dc280e97ab3a4275b5a68113b1a948b76d88d80637743ac0b05577814ea0",
     "input381/display/msm/sde/sde_connector.h": "977b71e9e8b6f90b3d0321fac06d08d375a094d0c0bf05eb25540f1e0139455a",
     "input381/display/msm/sde/sde_encoder_phys_cmd.c": "b47baf8f29820de641992736903328fa483ac53add94be0844ff45f075fba74f",
-    "input381/display/msm/sde/sde_kms.c": "afc534451ceacbd990c721a8dc4f33e608731b70c2f4678009002f3acf6bcb95"
+    "input381/display/msm/sde/sde_kms.c": "afc534451ceacbd990c721a8dc4f33e608731b70c2f4678009002f3acf6bcb95",
+    "input381/input381/goodix/goodix_brl_i2c.c": "a8eea010113aa18cfa81740de309c336885608519f779ca9770bfa6121f1158b",
+    "nfcCLS16/nfc_i2c_drv.c": "1d63c24b1d1d2921da52687d06aad650482c008c328a9501cea24ee7efe9385d",
+    "ufs-reboot39/drivers/ufs/host/ufs-qcom-pong-perf.h": "0b86549e8346ced290d4396f336585c20d1c53a532ab924921584f59599255cb",
+    "usbcCLG11/ucsi_glink_qti.c": "7d3d3bae751f91143c26835a126951959be4fb4778ea8c6bbd8a0d87a2fe0815",
+    "vidcCLS18/driver/platform/common/src/msm_vidc_platform.c": "dd8e377cc654f7393c70649d02ab36512147ed0b728036264fbfee3d97743d0f",
+    "vidcCLS18/driver/vidc/src/msm_vdec.c": "e9953d19ed3930259f2bb8fee8f9969dc578c1e271507c362b73b96a7a47ca29",
+    "vidcCLS18/driver/vidc/src/msm_vidc.c": "f81c4af4691b984d5cf8308275449a8ae08871c3630cd2e71a4cb974f256f711",
+    "vidcCLS18/driver/vidc/src/msm_vidc_control.c": "2b88a40b27651ed52d5bc0a46cd6b146a2504203f21f019a5dd15ced18cd160d",
+    "vidcCLS18/driver/vidc/src/msm_vidc_debug.c": "c5ca62cbec7e91f3123b1d90bb41e49ad703dd3fbf68a12ae9d31acba18cdc60",
+    "vidcCLS18/driver/vidc/src/msm_vidc_driver.c": "69d4759b6d6448314cc807b1a3e568176ac36346505a7c941b6ac31fa90c3f4e",
+    "vidcCLS18/driver/vidc/src/msm_vidc_memory.c": "725edb3b039874d7546c65fea8dce530b048719b14843ffc29836271774768a0",
+    "vidcCLS18/driver/vidc/src/msm_vidc_probe.c": "b782e16e847ec43474203243023ab186669a7286529406c8c4b66af462f51a2f",
+    "vidcCLS18/driver/vidc/src/venus_hfi.c": "a25fea7bd1efa8c99d97cbc1c9bed8be8e08ac34defa1254794daf99a06638df",
+    "vidcCLS18/driver/vidc/src/venus_hfi_response.c": "13c2f38878fd6a70828272140902ce72856ab2bb39c32481a35179d7816c1b8c"
+  },
+  "goodix_spi": {
+    "input381/input381/goodix/goodix_brl_spi.c": "66ab0ffcb780b5e160692c21d9fdad2ae07db16e2671066cd64bb80beb219e31",
+    "input381/input381/goodix/goodix_ts_core.c": "fed51fec815b07c46c1d2c3f87bbbc6fb45aacdeb6c5d0e0be2a00982f250791",
+    "input381/input381/goodix/goodix_ts_core.h": "aab5d3207a47164f49b95a6b351942d479495d407b65668306cd563a42e89ee4"
+  },
+  "kernel_overlays": {
+    "BUILD.bazel": "d74d02c7fbdac89669b81635f844788ddf85ed795557a023efb6b7318a682c30",
+    "drivers/devfreq/devfreq.c": "d1aef01b169f0b9f0183ba902f89139a7be71fe6f4b05224d6df6588e090d467",
+    "drivers/ufs/core/ufshcd.c": "e10b3634263f098ef754f1c108f3ad8f58534a48eb9deb90d0e51c72e1b5c86b",
+    "drivers/usb/dwc3/core.h": "3e00df013127045125f89f423b5516d66e9ee895203a01b3f73a46f567e2534e",
+    "drivers/usb/dwc3/ep0.c": "67a94c90155c90dbf0a76e308924bddebf55442d41e0f6a4a1dc64f1c8a7bbe4",
+    "drivers/usb/dwc3/gadget.c": "a4a97e8ff25879b6cd094efa4973e0542212cbd03e272be5fd10962317e57221",
+    "gki/aarch64/symbols/qcom": "12d8b4d09220866e635f55d64cc198b6c6d8f3546d7b3ff5ba23d67922f92047",
+    "kernel/power/wakeup_reason.c": "9afab9f135d7e5d0ec6550e282d9d637c5474cb6fde98e396260e7b8c8d6e0c5",
+    "localversion": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   }
 }

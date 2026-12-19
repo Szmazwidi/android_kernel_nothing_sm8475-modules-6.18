@@ -1,10 +1,16 @@
 # Nothing Phone (2) · 6.18.66 modules · LineageOS 24.0
 
-The NXP175 history is retained. The next two driver changes import the
-14 matched panel inputs and the three Goodix SPI files used to assemble
-the Goodix195 bank. [File digests](docs/pong-618-inputs.json) refer to
-source code. The comparison covers these inputs only. Other build overlays,
-firmware, signed modules and the signing environment are separate.
+The tree now includes the 38 module file overrides recorded for the
+PANEL178 build, including the paired radio unwind, SoundWire port mask,
+Glyph R2, display inputs and the 6.18 API adaptations. It also contains
+the three Goodix SPI changes used for the Goodix195 bank. The companion
+kernel matches all nine common kernel overrides in that build command.
+[SHA-256 inventory](docs/pong-618-inputs.json) covers these named source
+files. A clean rebuild from these public tips remains to be verified.
+
+The Glyph merge preserves [the original locking change and credits](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/976ccaa084ccb8d66f450712fd567d002abee925).
+The CDSP capability worker remains opt-in. Unsigned PD creation remains
+outside the tested configuration.
 
 A status read with a short reply now fails. A WR_PTR timeout and subsequent
 panel reset can still occur during boot. The change does not qualify every
