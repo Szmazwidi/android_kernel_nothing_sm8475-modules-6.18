@@ -227,6 +227,8 @@ static int goodix_spi_probe(struct spi_device *spi)
 	if (ret < 0)
 		return ret;
 
+	init_completion(&goodix_spi_bus.resume_done);
+	complete_all(&goodix_spi_bus.resume_done);
 	goodix_spi_bus.bus_type = GOODIX_BUS_TYPE_SPI;
 	goodix_spi_bus.dev = &spi->dev;
 	if (goodix_spi_bus.ic_type == IC_TYPE_BERLIN_A)
@@ -288,11 +290,34 @@ static const struct spi_device_id spi_id_table[] = {
 	{},
 };
 
+/*
+ * Device IRQs are restored before the GENI controller regains runtime PM.
+ * Arm the gate only after suspend_device_irqs() has drained IRQ threads.
+ * Use the SPI device for ordering, as the touch platform device is separate.
+ */
+static int goodix_spi_suspend_noirq(struct device *dev)
+{
+	reinit_completion(&goodix_spi_bus.resume_done);
+	return 0;
+}
+
+static int goodix_spi_resume(struct device *dev)
+{
+	complete_all(&goodix_spi_bus.resume_done);
+	return 0;
+}
+
+static const struct dev_pm_ops goodix_spi_pm_ops = {
+	.suspend_noirq = goodix_spi_suspend_noirq,
+	.resume = goodix_spi_resume,
+};
+
 static struct spi_driver goodix_spi_driver = {
 	.driver = {
 		.name = TS_DRIVER_NAME,
 		//.owner = THIS_MODULE,
 		.of_match_table = spi_matchs,
+		.pm = &goodix_spi_pm_ops,
 	},
 	.id_table = spi_id_table,
 	.probe = goodix_spi_probe,

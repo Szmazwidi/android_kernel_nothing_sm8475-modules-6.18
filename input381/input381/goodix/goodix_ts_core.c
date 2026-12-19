@@ -1621,6 +1621,16 @@ static irqreturn_t goodix_ts_threadirq_func(int irq, void *data)
 
 
 	goodix_wakeup_held(core_data, true);
+	/* Keep the wake IRQ armed and wait outside the extension mutex. */
+	if (core_data->bus->bus_type == GOODIX_BUS_TYPE_SPI &&
+	    !wait_for_completion_timeout(&core_data->bus->resume_done,
+					 msecs_to_jiffies(700))) {
+		dev_warn_ratelimited(core_data->bus->dev,
+				     "Timed out waiting for SPI resume\n");
+		goodix_wakeup_held(core_data, false);
+		return IRQ_HANDLED;
+	}
+
 	ts_esd->irq_status = true;
 	core_data->irq_trig_cnt++;
 	/* inform external module */

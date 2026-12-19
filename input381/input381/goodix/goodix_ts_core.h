@@ -432,6 +432,7 @@ enum goodix_ic_bus_type {
 };
 
 struct goodix_bus_interface {
+	struct completion resume_done;
 	int bus_type;
 	int ic_type;
 	int sub_ic_type;
