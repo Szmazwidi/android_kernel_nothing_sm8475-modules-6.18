@@ -6170,7 +6170,8 @@ sde_crtc_fod_atomic_check(struct sde_crtc_state *cstate,
 		dim_layer_stage = (cnt > 0) ? (max_stage + 1) : 0;
 	}
 
-	if (fod_plane_idx >= 0 || force_fod_ui)
+	/* A forced UI request can precede DPMS ON, without a FOD plane. */
+	if (dim_layer_stage != INT_MAX)
 		fod_dim_layer = sde_crtc_setup_fod_dim_layer(cstate, dim_layer_stage);
 
 	if (!fod_dim_layer && !cstate->fod_dim_layer)
