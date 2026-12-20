@@ -59,6 +59,6 @@
     "localversion": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   },
   "panel_dtbo": {
-    "tools/images/pong618/dt/dtbo-pong.dts": "a4185f4abf6327e69e5be4aa85189ce5917805173c924f179e62eecb3820be3a"
+    "tools/images/pong618/dt/build-lineage-dt.py": "a4185f4abf6327e69e5be4aa85189ce5917805173c924f179e62eecb3820be3a"
   }
 }
