@@ -442,7 +442,7 @@ struct sde_encoder_phys_cmd_te_timestamp {
  * @stream_sel:	Stream selection for multi-stream interfaces
  * @frame_tx_timeout_report_cnt: number of pp_done/ctl_done irq timeout errors
  * @autorefresh: autorefresh feature state
- * @pending_vblank_cnt: Atomic counter tracking pending wait for VBLANK
+ * @vblank_seq: RDPTR edge sequence for the next command-mode vblank
  * @pending_vblank_wq: Wait queue for blocking until VBLANK received
  * @wr_ptr_wait_success: log wr_ptr_wait success for release fence trigger
  * @te_timestamp_list: List head for the TE timestamp list
@@ -454,7 +454,7 @@ struct sde_encoder_phys_cmd {
 	int stream_sel;
 	int frame_tx_timeout_report_cnt;
 	struct sde_encoder_phys_cmd_autorefresh autorefresh;
-	atomic_t pending_vblank_cnt;
+	atomic_t vblank_seq;
 	wait_queue_head_t pending_vblank_wq;
 	bool wr_ptr_wait_success;
 	struct list_head te_timestamp_list;
@@ -532,8 +532,8 @@ struct sde_enc_phys_init_params {
 /**
  * sde_encoder_wait_info - container for passing arguments to irq wait functions
  * @wq: wait queue structure
- * @atomic_cnt: wait until atomic_cnt equals zero
- * @count_check: wait for specific atomic_cnt instead of zero.
+ * @atomic_cnt: completion counter or RDPTR sequence
+ * @count_check: target count, or starting sequence for RDPTR
  * @timeout_ms: timeout value in milliseconds
  */
 struct sde_encoder_wait_info {

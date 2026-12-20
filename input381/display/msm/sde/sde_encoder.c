@@ -369,8 +369,17 @@ static void sde_configure_qdss(struct sde_encoder_virt *sde_enc,
 	hw_qdss->ops.enable_qdss_events(hw_qdss, sde_enc->qdss_status);
 }
 
+/* Frame counters drain to a target. RDPTR notifies every waiter on one edge. */
+static bool _sde_encoder_irq_arrived(const struct sde_encoder_wait_info *info,
+		bool rdptr)
+{
+	u32 count = atomic_read(info->atomic_cnt);
+
+	return rdptr ? count != info->count_check : count == info->count_check;
+}
+
 static int _sde_encoder_wait_timeout(int32_t drm_id, int32_t hw_id,
-	s64 timeout_ms, struct sde_encoder_wait_info *info)
+	s64 timeout_ms, struct sde_encoder_wait_info *info, bool rdptr)
 {
 	int rc = 0;
 	s64 wait_time_jiffies = msecs_to_jiffies(timeout_ms);
@@ -380,7 +389,7 @@ static int _sde_encoder_wait_timeout(int32_t drm_id, int32_t hw_id,
 
 	do {
 		rc = wait_event_timeout(*(info->wq),
-			atomic_read(info->atomic_cnt) == info->count_check,
+			_sde_encoder_irq_arrived(info, rdptr),
 			wait_time_jiffies);
 		cur_ktime = ktime_get();
 
@@ -389,14 +398,14 @@ static int _sde_encoder_wait_timeout(int32_t drm_id, int32_t hw_id,
 			info->count_check);
 
 		/* Make an early exit if the condition is already satisfied */
-		if ((atomic_read(info->atomic_cnt) < info->count_check) &&
+		if (!rdptr && (atomic_read(info->atomic_cnt) < info->count_check) &&
 				(info->count_check < curr_atomic_cnt)) {
 			rc = true;
 			break;
 		}
 
 	/* If we timed out, counter is valid and time is less, wait again */
-	} while ((atomic_read(info->atomic_cnt) != info->count_check) &&
+	} while (!_sde_encoder_irq_arrived(info, rdptr) &&
 			(rc == 0) &&
 			(ktime_compare_safe(exp_ktime, cur_ktime) > 0));
 
@@ -551,7 +560,7 @@ int sde_encoder_helper_wait_for_irq(struct sde_encoder_phys *phys_enc,
 		ret = _sde_encoder_wait_timeout(DRMID(phys_enc->parent),
 				irq->hw_idx,
 				(wait_info->timeout_ms/EVT_TIME_OUT_SPLIT),
-				wait_info);
+				wait_info, intr_idx == INTR_IDX_RDPTR);
 		if (ret)
 			break;
 	}
@@ -569,6 +578,10 @@ int sde_encoder_helper_wait_for_irq(struct sde_encoder_phys *phys_enc,
 			local_irq_save(flags);
 			irq->cb.func(phys_enc, irq->irq_idx);
 			local_irq_restore(flags);
+			ret = 0;
+		} else if (intr_idx == INTR_IDX_RDPTR &&
+				_sde_encoder_irq_arrived(wait_info, true)) {
+			/* The IRQ raced the deadline and cleared the status. */
 			ret = 0;
 		} else {
 			ret = -ETIMEDOUT;

@@ -552,7 +552,9 @@ static void sde_encoder_phys_cmd_te_rd_ptr_irq(void *arg, int irq_idx)
 		phys_enc->parent_ops.handle_vblank_virt(phys_enc->parent,
 			phys_enc);
 
-	atomic_add_unless(&cmd_enc->pending_vblank_cnt, -1, 0);
+	/* Publish completion before waking all current vblank waiters. */
+	smp_mb__before_atomic();
+	atomic_inc(&cmd_enc->vblank_seq);
 	wake_up_all(&cmd_enc->pending_vblank_wq);
 	SDE_ATRACE_END("rd_ptr_irq");
 }
@@ -2221,10 +2223,11 @@ static int sde_encoder_phys_cmd_wait_for_vblank(
 		return rc;
 
 	wait_info.wq = &cmd_enc->pending_vblank_wq;
-	wait_info.atomic_cnt = &cmd_enc->pending_vblank_cnt;
+	wait_info.atomic_cnt = &cmd_enc->vblank_seq;
 	wait_info.timeout_ms = _sde_encoder_phys_cmd_get_idle_timeout(phys_enc);
 
-	atomic_inc(&cmd_enc->pending_vblank_cnt);
+	/* A timed-out or skipped wait must not consume the next edge. */
+	wait_info.count_check = atomic_read(&cmd_enc->vblank_seq);
 
 	rc = sde_encoder_helper_wait_for_irq(phys_enc, INTR_IDX_RDPTR,
 			&wait_info);
@@ -2710,7 +2713,7 @@ struct sde_encoder_phys *sde_encoder_phys_cmd_init(
 	atomic_set(&phys_enc->vblank_refcount, 0);
 	atomic_set(&phys_enc->pending_kickoff_cnt, 0);
 	atomic_set(&phys_enc->pending_retire_fence_cnt, 0);
-	atomic_set(&cmd_enc->pending_vblank_cnt, 0);
+	atomic_set(&cmd_enc->vblank_seq, 0);
 	init_waitqueue_head(&phys_enc->pending_kickoff_wq);
 	init_waitqueue_head(&cmd_enc->pending_vblank_wq);
 	atomic_set(&cmd_enc->autorefresh.kickoff_cnt, 0);
