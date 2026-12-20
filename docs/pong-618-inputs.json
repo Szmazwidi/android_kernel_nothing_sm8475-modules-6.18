@@ -20,9 +20,12 @@
     "input381/display/msm/dsi/nt_display.c": "40453bb165702dcd1eb5887d12f13b4ae5c832c48630b1a6c62eec9c5f7cd8a9",
     "input381/display/msm/msm_atomic.c": "23dec0ee721f0722484b8bbf46ae341d0e89311e405fd9c215690675d5cc050e",
     "input381/display/msm/msm_drv.h": "97136f494d5463936aa910216c0ee80d1b92bfed65365c1cbe363ace452bd089",
-    "input381/display/msm/sde/sde_connector.c": "2e61dc280e97ab3a4275b5a68113b1a948b76d88d80637743ac0b05577814ea0",
-    "input381/display/msm/sde/sde_connector.h": "977b71e9e8b6f90b3d0321fac06d08d375a094d0c0bf05eb25540f1e0139455a",
-    "input381/display/msm/sde/sde_encoder_phys_cmd.c": "b47baf8f29820de641992736903328fa483ac53add94be0844ff45f075fba74f",
+    "input381/display/msm/sde/sde_connector.c": "1c41f087c8906cb1dad4d2dd6c0e5385304873758955fdbd5b03f3e05c6ee210",
+    "input381/display/msm/sde/sde_connector.h": "7af2aa8c59929d19dd1be48da1a713cac4d87c28358e9c8d21fbd63d35b71516",
+    "input381/display/msm/sde/sde_crtc.c": "15e0a836f6e77372dcfd6d2c886074444c7901c104fe537afbb55a6b5e3d8141",
+    "input381/display/msm/sde/sde_encoder.c": "6a4f6f048cf46246747726f188135d5a9f9ef89cabd9bca0013d47e485aad5ec",
+    "input381/display/msm/sde/sde_encoder_phys.h": "f1d5b41a55b8371ed6535f5d5da84adc96314855e1303a66e7e56477d0c6b5fe",
+    "input381/display/msm/sde/sde_encoder_phys_cmd.c": "d08e8e561b11169c9e7903da4169ab15e642d76bac3b909cbaad4b08dfc88f06",
     "input381/display/msm/sde/sde_kms.c": "afc534451ceacbd990c721a8dc4f33e608731b70c2f4678009002f3acf6bcb95",
     "input381/input381/goodix/goodix_brl_i2c.c": "a8eea010113aa18cfa81740de309c336885608519f779ca9770bfa6121f1158b",
     "nfcCLS16/nfc_i2c_drv.c": "1d63c24b1d1d2921da52687d06aad650482c008c328a9501cea24ee7efe9385d",
@@ -54,5 +57,8 @@
     "gki/aarch64/symbols/qcom": "12d8b4d09220866e635f55d64cc198b6c6d8f3546d7b3ff5ba23d67922f92047",
     "kernel/power/wakeup_reason.c": "9afab9f135d7e5d0ec6550e282d9d637c5474cb6fde98e396260e7b8c8d6e0c5",
     "localversion": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "panel_dtbo": {
+    "tools/images/pong618/dt/dtbo-pong.dts": "a4185f4abf6327e69e5be4aa85189ce5917805173c924f179e62eecb3820be3a"
   }
 }

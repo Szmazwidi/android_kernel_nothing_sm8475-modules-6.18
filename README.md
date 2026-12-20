@@ -2,21 +2,28 @@
 
 [Szmazwidi](https://github.com/Szmazwidi) and OpenAI Codex co-develop this port. See the [commit-by-commit credits](docs/PONG-AUTHORS.md).
 
-The tree now includes the 38 module file overrides recorded for the
-PANEL178 build, including the paired radio unwind, SoundWire port mask,
-Glyph R2, display inputs and the 6.18 API adaptations. It also contains
-the three Goodix SPI changes used for the Goodix195 bank. The companion
-kernel matches all nine common kernel overrides in that build command.
-[SHA-256 inventory](docs/pong-618-inputs.json) covers these named source
-files. A clean rebuild from these public tips remains to be verified.
+The [inventory](docs/pong-618-inputs.json) identifies 41 module source
+overrides for the Android display build, three Goodix SPI inputs and
+nine common-kernel overrides. The kernel source is pinned at
+[c3520594](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/c3520594aa3bd0c0ea1bb37a20e61e204aaf222c).
+A full clean build of the combined public repositories remains unverified.
+
+**Display on 6.18.66.** Use this tree for the Android display module.
+The recovery and charger path uses the older PANEL178 module from
+[d5970779](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/tree/d59707796d6d73906b74aeeef8ea75fc7a949e0e).
+The split matters because both modes share vendor_boot. Preserve the
+module load lists in the companion device tree. Do not mix module signing
+keys. See the [device tree build](tools/images/pong618/dt/README.md)
+for the two inputs used on the current lab build.
+
+Android builds 285 and 290 booted with the revised WR_PTR, RDPTR and
+fingerprint dim-layer paths. Neither showed the previous RSC timeout in
+the captured logs. Build 290 needed a second panel status read. The
+visible glitch at boot and intermittent blackout remain open.
 
 The Glyph merge preserves [the original locking change and credits](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/976ccaa084ccb8d66f450712fd567d002abee925).
 The CDSP capability worker remains opt-in. Unsigned PD creation remains
 outside the tested configuration.
-
-A status read with a short reply now fails. A WR_PTR timeout and subsequent
-panel reset can still occur during boot. The change does not qualify every
-display mode or resolve the intermittent blackout.
 
 Use the same branch in [kernel](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/pong-a17-6.18.66-lineage)
 and [device](https://github.com/Szmazwidi/android_device_nothing_Pong/tree/pong-a17-6.18.66-lineage).

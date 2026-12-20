@@ -1,4 +1,35 @@
-# Device tree of the development image
+# LineageOS 24.0 on Pong
+
+With Python 3 and the libfdt Python bindings, run this from the repository
+root with a new output directory.
+
+```sh
+python3 tools/images/pong618/dt/build-lineage-dt.py pong-dt
+```
+
+The two inputs stay unchanged. The new directory contains unsigned
+build inputs only. The tool checks all four SHA-256 values and refuses
+an existing output directory. Pack and sign with the standard Android
+build. Do not flash these intermediate files.
+
+| Output | SHA-256 |
+| --- | --- |
+| dtb/pong.dtb | `2365bf9e4a617c6531cc72d252424dce07341a882538369f898286bc704cc34f` |
+| dtbo.img | `f869dbf7023c76409c6725e81d8e96ef80b64525d8d8719d2e84339dc1236746` |
+
+Both files match the unsigned inputs from build 290 byte for byte.
+The base includes the lab CPU map, CVP address ranges and
+[blazerpaul15's IPA mailbox](https://github.com/paulblazer15/kernel_nothing_sm8475-devicetrees/commit/460188cec87ee1d6b4c90d98e8df5137f7e1bbc0).
+The two overlay differences from image 734 are the PMR735B state already
+present on the Goodix195 build and a default of 1638/4095 for NT37705.
+They were checked after applying the overlay to all three base trees.
+
+Keep the DTS dumps for inspection. Recompiling the old overlay dump
+changes the 8-byte WCD938x microphone-bias property to 6 bytes on the
+tested dtc. The transformation works directly on the original FDT and
+retains both 32-bit cells.
+
+## Historical inputs from image 734
 
 These are the device tree blobs the 6.18 kernel runs with on the development phone (image 734).
 They are binaries: there is no DTS source tree for them in this repository.
