@@ -852,7 +852,7 @@ static int _sde_encoder_phys_cmd_handle_framedone_timeout(
 			frame_event);
 
 	/* check if panel is still sending TE signal or not */
-	if (sde_connector_esd_status(phys_enc->connector))
+	if (sde_connector_esd_status(phys_enc->connector, NULL))
 		goto exit;
 
 	/* to avoid flooding, only log first time, and "dead" time */
@@ -1999,7 +1999,14 @@ static int _sde_encoder_phys_cmd_wait_for_wr_ptr(
 			     start, atomic_read(&phys_enc->pending_retire_fence_cnt),
 			     atomic_read(&phys_enc->pending_kickoff_cnt), rd_us, timeout_ms);
 
-		ret = (frame_pending || sde_connector_esd_status(phys_enc->connector)) ? ret : 0;
+		if (!frame_pending)
+			ret = sde_connector_esd_status(phys_enc->connector,
+					&phys_enc->pending_retire_fence_cnt);
+		if (ret > 0) {
+			/* The IRQ handled retirement. Do not consume a later fence. */
+			ret = 0;
+			goto done;
+		}
 
 		/*
 		 * There can be few cases of ESD where CTL_START is cleared but
@@ -2028,6 +2035,7 @@ static int _sde_encoder_phys_cmd_wait_for_wr_ptr(
 			sde_encoder_helper_hw_fence_sw_override(phys_enc, ctl);
 	}
 
+done:
 	pr_info_once("PONG_WRPTR first_exit rc=%d retire=%d kick=%d\n", ret,
 		     atomic_read(&phys_enc->pending_retire_fence_cnt),
 		     atomic_read(&phys_enc->pending_kickoff_cnt));

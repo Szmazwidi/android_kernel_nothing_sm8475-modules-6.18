@@ -1363,8 +1363,11 @@ int sde_connector_get_panel_vfp(struct drm_connector *connector,
 /**
  * sde_connector_esd_status - helper function to check te status
  * @connector: Pointer to DRM connector object
+ * @pending_retire: WR_PTR retire count, NULL for an unconditional check
+ *
+ * Return: 1 if already retired, 0 on normal success, negative on failure.
  */
-int sde_connector_esd_status(struct drm_connector *connector);
+int sde_connector_esd_status(struct drm_connector *connector, const atomic_t *pending_retire);
 
 const char *sde_conn_get_topology_name(struct drm_connector *conn,
 		struct msm_display_topology topology);

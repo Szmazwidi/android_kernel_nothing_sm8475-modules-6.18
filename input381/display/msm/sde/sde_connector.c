@@ -3745,7 +3745,7 @@ const char *sde_conn_get_topology_name(struct drm_connector *conn,
 	return e_topology_name[topology_idx].name;
 }
 
-int sde_connector_esd_status(struct drm_connector *conn)
+int sde_connector_esd_status(struct drm_connector *conn, const atomic_t *pending_retire)
 {
 	struct sde_connector *sde_conn = NULL;
 	struct dsi_display *display;
@@ -3766,6 +3766,11 @@ int sde_connector_esd_status(struct drm_connector *conn)
 		SDE_ERROR("ESD recovery already pending\n");
 		mutex_unlock(&sde_conn->lock);
 		return -ETIMEDOUT;
+	}
+	/* WR_PTR may have retired the frame while we waited for the lock. */
+	if (pending_retire && !atomic_read(pending_retire)) {
+		mutex_unlock(&sde_conn->lock);
+		return 1;
 	}
 	ret = sde_conn->ops.check_status(&sde_conn->base,
 					 sde_conn->display, true);
