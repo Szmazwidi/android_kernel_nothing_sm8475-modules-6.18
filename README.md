@@ -3,10 +3,29 @@
 [Szmazwidi](https://github.com/Szmazwidi) and OpenAI Codex co-develop this port. See the [commit-by-commit credits](docs/PONG-AUTHORS.md).
 
 The [inventory](docs/pong-618-inputs.json) identifies 41 module source
-overrides for the Android display build, three Goodix SPI inputs and
+overrides for the Android modules, three Goodix SPI inputs and
 nine common-kernel overrides. The kernel source is pinned at
 [c3520594](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/c3520594aa3bd0c0ea1bb37a20e61e204aaf222c).
 A full clean build of the combined public repositories remains unverified.
+
+**Direct sensor channels on ARM64.** Build `frpc-legacy-sdsp.ko` from
+[this source](frpcLegacyCLS10/src/adsprpc.c) for the sensor DSP. Keep the
+existing module signing identity, access policy and load lists. The matching
+device tree expects this file in `modules/` and delivers it in `vendor_dlkm`.
+
+On build 296 the controller rejected the legacy buffer mapping. Build 302
+uses process group methods 4 and 5 for SDSP with a byte count for the page
+list. The controller accepted both operations in the accelerometer trace.
+All 14 advertised sensor and rate combinations opened, delivered records
+and stopped. One had a timestamp error. In three of eight follow-up runs
+of the uncalibrated gyroscope at `RATE_VERY_FAST`, the fourth sample's
+timestamp went backwards by about 14 seconds.
+
+This is a local adaptation of the existing driver. The
+[LineageOS driver](https://github.com/LineageOS/android_kernel_nothing_sm8475/tree/4ec5491f6b5fd8776207a2a453d6b98b1928de7a)
+and [arter97's tree](https://github.com/arter97/android_kernel_nothing_sm8475/tree/906ca150c6ae88737b629521205fa3c445238c99)
+provided the reference for the protocol on this device. The native CDSP
+driver and other DSP domains keep their previous behavior.
 
 **Display on 6.18.66.** Use this tree for the Android display module.
 The recovery and charger path uses the older PANEL178 module from
@@ -20,6 +39,9 @@ Android builds 285 and 290 booted with the revised WR_PTR, RDPTR and
 fingerprint dim-layer paths. Neither showed the previous RSC timeout in
 the captured logs. Build 290 needed a second panel status read. The
 visible glitch at boot and intermittent blackout remain open.
+Build 302 used the same display module as 296. Its first panel status read
+needed a retry. The log shows seven RSC vblank timeouts after switches to
+60 Hz between seconds 31 and 51. The screen was not observed on this boot.
 
 The Glyph merge preserves [the original locking change and credits](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/976ccaa084ccb8d66f450712fd567d002abee925).
 The CDSP capability worker remains opt-in. Unsigned PD creation remains

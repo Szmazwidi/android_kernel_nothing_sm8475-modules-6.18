@@ -4913,6 +4913,18 @@ bail:
 	return err;
 }
 
+/*
+ * Pong's arm64 SLPI firmware expects the 64-bit process-group map
+ * and unmap pair. The page list length is in bytes for method 4.
+ * The legacy port has no compat_ioctl callback, which is independent
+ * of the format used by the kernel for this DSP transaction.
+ */
+static bool fastrpc_use_mmap64(const struct fastrpc_file *fl)
+{
+	return fl->apps->compat ||
+		(IS_ENABLED(CONFIG_64BIT) && fl->cid == SDSP_DOMAIN_ID);
+}
+
 static int fastrpc_unmap_on_dsp(struct fastrpc_file *fl,
 		uintptr_t raddr, uint64_t phys, size_t size, uint32_t flags)
 {
@@ -4932,7 +4944,7 @@ static int fastrpc_unmap_on_dsp(struct fastrpc_file *fl,
 	ra[0].buf.len = sizeof(inargs);
 
 	ioctl.inv.handle = FASTRPC_STATIC_HANDLE_PROCESS_GROUP;
-	if (fl->apps->compat)
+	if (fastrpc_use_mmap64(fl))
 		ioctl.inv.sc = REMOTE_SCALARS_MAKE(5, 1, 0);
 	else
 		ioctl.inv.sc = REMOTE_SCALARS_MAKE(3, 1, 0);
@@ -4980,7 +4992,7 @@ static int fastrpc_mmap_on_dsp(struct fastrpc_file *fl, uint32_t flags,
 	inargs.pid = fl->tgid;
 	inargs.vaddrin = (uintptr_t)va;
 	inargs.flags = flags;
-	inargs.num = fl->apps->compat ? num * sizeof(page) : num;
+	inargs.num = fastrpc_use_mmap64(fl) ? num * sizeof(page) : num;
 	ra[0].buf.pv = (void *)&inargs;
 	ra[0].buf.len = sizeof(inargs);
 	page.addr = phys;
@@ -4992,7 +5004,7 @@ static int fastrpc_mmap_on_dsp(struct fastrpc_file *fl, uint32_t flags,
 	ra[2].buf.len = sizeof(routargs);
 
 	ioctl.inv.handle = FASTRPC_STATIC_HANDLE_PROCESS_GROUP;
-	if (fl->apps->compat)
+	if (fastrpc_use_mmap64(fl))
 		ioctl.inv.sc = REMOTE_SCALARS_MAKE(4, 2, 1);
 	else
 		ioctl.inv.sc = REMOTE_SCALARS_MAKE(2, 2, 1);

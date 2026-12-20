@@ -5,7 +5,7 @@
     "cfg468/wireless/core.c": "99a9cf27a966b19588eec352cfca51d36e63c34af368d8458a51a4cc35bb6d32",
     "cfg468/wireless/sysfs.c": "ea45c3bd8608175a6e2832c1e3781ee856b81952a9f540536b0a7e8e9322cff2",
     "cnssCLS32/drivers/net/wireless/cnss2/power.c": "37ff36ac04b52d370d3f9f30a3b9def6d153e08c0fa2ba589ccb078aee35de52",
-    "frpcLegacyCLS10/src/adsprpc.c": "679cab528e8ab3bbcb53c8e0d9d748f52499594453972383b01d2ba096e3ed06",
+    "frpcLegacyCLS10/src/adsprpc.c": "2fd041e75cc48cfbc73435fc0b4b9fd443bda9b39e1f72f7ca7ac569fe9e4a8c",
     "frpcNativeCLS10/dsp/dsp/fastrpc.c": "5d81f439938c0f3d70981aaff26d539ac160d56c740e6dbcc1385eae4b3a69fc",
     "glyphCLS19/leds-aw20036.c": "887fc8e5b46577964a07e352650887b795a0ee7c0eafdac74500f7ff4573dd7a",
     "glyphCLS19/leds-aw20036.h": "8fc838b4ec691c7a932574119f2790607342aac67935cb1c214ce24b29035c61",
