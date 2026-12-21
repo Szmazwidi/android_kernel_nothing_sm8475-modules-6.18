@@ -8,6 +8,18 @@ nine common-kernel overrides. The kernel source is pinned at
 [c3520594](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/c3520594aa3bd0c0ea1bb37a20e61e204aaf222c).
 A full clean build of the combined public repositories remains unverified.
 
+**Bluetooth and Wi-Fi on 6.18.66.** Build the [six radio inputs](docs/radio-61866.json)
+together. Pair `btCLS33:btCLS33` with `cnssCLS32:wireless407`. Select
+`btpower.ko` from the first target. The second target also emits a module
+with that name. Only the first exports the shared guard used by `cnss2.ko`.
+The two BT_EN patches in the device archive are already applied here.
+
+Kleaf reproduced the code, data, symbol tables and relocations of both
+modules in build 311. Their GNU build IDs differ from the original build.
+The shared guard defers GPIO deassertion during a Bluetooth transition,
+while Bluetooth owns the line or while a HAL vote remains active.
+Warm Bluetooth restart and sleep transitions still need hardware tests.
+
 **USB and PMIC on 6.18.66.** Use the [four driver sources and module
 identities](docs/usb-pmic-61866.json) together. The retained object rebuilds
 match the unsigned originals byte for byte. All four build IDs and 261

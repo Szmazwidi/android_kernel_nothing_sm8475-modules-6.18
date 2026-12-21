@@ -1067,19 +1067,27 @@ retry_gpio_req:
 	}
 
 	if (ret) {
-		cnss_pr_err("QCA6490 XO CLK Gpio request failed\n");
+		cnss_pr_err("QCA6490 XO_CLK gpio=%d requested=%d request_rc=%d\n",
+			    xo_clk_gpio, enable, ret);
 		return;
 	}
 
 	if (enable) {
-		gpio_direction_output(xo_clk_gpio, 1);
+		ret = gpio_direction_output(xo_clk_gpio, 1);
 		/*XO CLK must be asserted for some time before WLAN_EN */
 		usleep_range(100, 200);
 	} else {
 		/* Assert XO CLK ~(2-5)ms before off for valid latch in HW */
 		usleep_range(2000, 5000);
-		gpio_direction_output(xo_clk_gpio, 0);
+		ret = gpio_direction_output(xo_clk_gpio, 0);
 	}
+
+	if (ret)
+		cnss_pr_err("QCA6490 XO_CLK gpio=%d requested=%d direction_rc=%d\n",
+			    xo_clk_gpio, enable, ret);
+	else
+		cnss_pr_dbg("QCA6490 XO_CLK gpio=%d requested=%d direction_rc=0\n",
+			    xo_clk_gpio, enable);
 
 	gpio_free(xo_clk_gpio);
 }
@@ -1261,36 +1269,55 @@ set_wlan_en:
 	return ret;
 }
 
+struct cnss_bt_en_low_context {
+	struct cnss_plat_data *plat_priv;
+	bool latch_xo;
+};
+
+static int cnss_drive_bt_en_low(void *context)
+{
+	struct cnss_bt_en_low_context *request = context;
+	struct cnss_plat_data *plat_priv = request->plat_priv;
+	int ret;
+
+	if (request->latch_xo)
+		cnss_set_xo_clk_gpio_state(plat_priv, true);
+	ret = gpio_direction_output(plat_priv->pinctrl_info.bt_en_gpio, 0);
+	if (request->latch_xo)
+		cnss_set_xo_clk_gpio_state(plat_priv, false);
+	return ret;
+}
+
+int cnss_try_bt_en_low(struct cnss_plat_data *plat_priv, bool latch_xo)
+{
+	struct cnss_bt_en_low_context request = { plat_priv, latch_xo };
+
+	if (!gpio_is_valid(plat_priv->pinctrl_info.bt_en_gpio))
+		return -EINVAL;
+	if (plat_priv->device_id != QCA6490_DEVICE_ID)
+		return cnss_drive_bt_en_low(&request);
+
+	return btpower_pong_bt_en_if_idle(cnss_drive_bt_en_low, &request);
+}
+
 void cnss_release_bt_en_bootstrap(struct cnss_plat_data *plat_priv)
 {
 	struct cnss_pinctrl_info *pinctrl_info = &plat_priv->pinctrl_info;
-	int ret, bt_state;
+	int ret;
 
 	if (!pinctrl_info->bt_en_bootstrap_asserted)
 		return;
-
 	if (plat_priv->device_id != QCA6490_DEVICE_ID ||
-	    pinctrl_info->bt_en_gpio < 0) {
+	    !gpio_is_valid(pinctrl_info->bt_en_gpio)) {
 		pinctrl_info->bt_en_bootstrap_asserted = false;
 		return;
 	}
 
-	/* BT_EN is shared with Bluetooth. Release the temporary WLAN
-	 * bootstrap vote only when the Bluetooth power driver reports
-	 * that Bluetooth is actually powered off.
-	 */
-	bt_state = btpower_get_power_state();
-	if (bt_state != BT_POWER_DISABLE) {
-		cnss_pr_info("BT power state %d active, keeping BT_EN asserted\n",
-			     bt_state);
-		pinctrl_info->bt_en_bootstrap_asserted = false;
+	ret = cnss_try_bt_en_low(plat_priv, true);
+	if (ret == -EBUSY) {
+		cnss_pr_dbg("BT_EN owned by Bluetooth, deferring WLAN bootstrap release\n");
 		return;
 	}
-
-	cnss_set_xo_clk_gpio_state(plat_priv, true);
-	ret = gpio_direction_output(pinctrl_info->bt_en_gpio, 0);
-	cnss_set_xo_clk_gpio_state(plat_priv, false);
-
 	if (ret) {
 		cnss_pr_err("Failed to release temporary BT_EN GPIO(%d), err=%d\n",
 			    pinctrl_info->bt_en_gpio, ret);

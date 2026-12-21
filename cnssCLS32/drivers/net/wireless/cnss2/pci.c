@@ -4198,14 +4198,21 @@ retry:
 		}
 		if (ret == -EAGAIN && retry++ < POWER_ON_RETRY_MAX_TIMES) {
 			cnss_power_off_device(plat_priv);
-			/* Force toggle BT_EN GPIO low */
-			if (retry == POWER_ON_RETRY_MAX_TIMES) {
+			/* The final retry can pulse BT_EN only while Bluetooth is idle. */
+			if (retry == POWER_ON_RETRY_MAX_TIMES && bt_en_gpio >= 0) {
+				int gpio_ret;
+
 				cnss_pr_dbg("Retry #%d. Set BT_EN GPIO(%u) low\n",
 					    retry, bt_en_gpio);
-				if (bt_en_gpio >= 0)
-					gpio_direction_output(bt_en_gpio, 0);
-				cnss_pr_dbg("BT_EN GPIO val: %d\n",
-					    gpio_get_value(bt_en_gpio));
+				gpio_ret = cnss_try_bt_en_low(plat_priv, false);
+				if (gpio_ret == -EBUSY)
+					cnss_pr_dbg("BT_EN owned by Bluetooth, skipping PCI retry pulse\n");
+				else if (gpio_ret)
+					cnss_pr_err("Failed to set BT_EN GPIO low, err = %d\n",
+						    gpio_ret);
+				else
+					cnss_pr_dbg("BT_EN GPIO val: %d\n",
+						    gpio_get_value(bt_en_gpio));
 			}
 			cnss_pr_dbg("Retry to resume PCI link #%d\n", retry);
 			cnss_pr_dbg("Value of SW_CTRL GPIO: %d\n",

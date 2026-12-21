@@ -881,6 +881,7 @@ int cnss_get_wlan_sw_ctrl(struct cnss_plat_data *plat_priv);
 int cnss_power_on_device(struct cnss_plat_data *plat_priv, bool reset);
 void cnss_power_off_device(struct cnss_plat_data *plat_priv);
 void cnss_release_bt_en_bootstrap(struct cnss_plat_data *plat_priv);
+int cnss_try_bt_en_low(struct cnss_plat_data *plat_priv, bool latch_xo);
 bool cnss_is_device_powered_on(struct cnss_plat_data *plat_priv);
 int cnss_enable_dev_sol_irq(struct cnss_plat_data *plat_priv);
 int cnss_disable_dev_sol_irq(struct cnss_plat_data *plat_priv);

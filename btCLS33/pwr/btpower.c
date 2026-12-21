@@ -12,6 +12,7 @@
 
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/rfkill.h>
@@ -422,6 +423,24 @@ int btpower_get_power_state(void)
 }
 EXPORT_SYMBOL_GPL(btpower_get_power_state);
 
+/* Protect the physical GPIO transition independently of an asynchronous HAL vote. */
+static DEFINE_MUTEX(pong_bt_en_lock);
+static bool pong_bt_en_owned;
+
+int btpower_pong_bt_en_if_idle(int (*deassert)(void *), void *context)
+{
+	int ret = -EBUSY;
+
+	if (!mutex_trylock(&pong_bt_en_lock))
+		return ret;
+
+	if (!pong_bt_en_owned && !READ_ONCE(pong_bt_power_state))
+		ret = deassert(context);
+	mutex_unlock(&pong_bt_en_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(btpower_pong_bt_en_if_idle);
+
 static struct fmdOperationStruct fmdStruct;
 char *default_crash_reason = "Crash reason not found";
 
@@ -736,16 +755,21 @@ retry_gpio_req:
 	}
 
 	if (enable) {
-		gpio_direction_output(xo_clk_gpio, 1);
+		rc = gpio_direction_output(xo_clk_gpio, 1);
 		/*XO CLK must be asserted for some time before BT_EN */
 		usleep_range(100, 200);
 	} else {
 		/* Assert XO CLK ~(2-5)ms before off for valid latch in HW */
 		usleep_range(4000, 6000);
-		gpio_direction_output(xo_clk_gpio, 0);
+		rc = gpio_direction_output(xo_clk_gpio, 0);
 	}
 
-	pr_info("%s:gpio(%d) success\n", __func__, xo_clk_gpio);
+	if (rc)
+		pr_err("%s: XO_CLK gpio=%d requested=%d direction_rc=%d\n",
+		       __func__, xo_clk_gpio, enable, rc);
+	else
+		pr_info("%s: XO_CLK gpio=%d requested=%d direction_rc=0\n",
+			__func__, xo_clk_gpio, enable);
 
 	gpio_free(xo_clk_gpio);
 }
@@ -871,9 +895,8 @@ static int bt_configure_gpios(int on)
 			gpio_get_value(bt_reset_gpio);
 		msleep(50);
 		}
-		pr_info("BTON:Turn Bt OFF post asserting BT_EN to low\n");
-		pr_info("bt-reset-gpio(%d) value(%d)\n", bt_reset_gpio,
-			gpio_get_value(bt_reset_gpio));
+		pr_info("BTON: BT_EN after reset decision gpio(%d) value(%d)\n",
+			bt_reset_gpio, gpio_get_value(bt_reset_gpio));
 
 		if (bt_sw_ctrl_gpio >= 0) {
 			power_src.platform_state[BT_SW_CTRL_GPIO] =
@@ -1029,6 +1052,19 @@ static int bt_configure_gpios(int on)
 	return rc;
 }
 
+static int bt_configure_gpios_serialized(int on)
+{
+	int ret;
+
+	mutex_lock(&pong_bt_en_lock);
+	ret = bt_configure_gpios(on);
+	/* A failed enable may have partially driven the line. Release on a successful off. */
+	if (on || !ret)
+		pong_bt_en_owned = on;
+	mutex_unlock(&pong_bt_en_lock);
+	return ret;
+}
+
 static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int fmd_state)
 {
 	struct vreg_data *vregs;
@@ -1102,7 +1138,7 @@ static int bt_regulators_pwr(int pwr_state)
 		if (pwr_data->bt_gpio_sys_rst > 0) {
 			power_src.bt_state[BT_RESET_GPIO] = DEFAULT_INVALID_VALUE;
 			power_src.bt_state[BT_SW_CTRL_GPIO] = DEFAULT_INVALID_VALUE;
-			rc = bt_configure_gpios(POWER_ENABLE);
+			rc = bt_configure_gpios_serialized(POWER_ENABLE);
 			if (rc < 0) {
 				pr_err("%s: bt_power gpio config failed\n",
 					__func__);
@@ -1117,7 +1153,7 @@ static int bt_regulators_pwr(int pwr_state)
 					__func__);
 			}else {
 				if (!get_fmd_mode())
-					bt_configure_gpios(POWER_DISABLE);
+					bt_configure_gpios_serialized(POWER_DISABLE);
 			}
 		}
 gpio_fail:
@@ -1278,7 +1314,7 @@ static int platform_regulators_pwr(int pwr_state)
 						regulator_get_voltage(platform_vregs->reg);
 			}
 		}
-		rc = bt_configure_gpios(POWER_ENABLE);
+		rc = bt_configure_gpios_serialized(POWER_ENABLE);
 		if (rc < 0) {
 			pr_err("%s: bt_power gpio config failed\n",
 				__func__);
@@ -1287,7 +1323,7 @@ static int platform_regulators_pwr(int pwr_state)
 		break;
 	case POWER_DISABLE:
 		if (!get_fmd_mode()) {
-			rc = bt_configure_gpios(POWER_DISABLE);
+			rc = bt_configure_gpios_serialized(POWER_DISABLE);
 			if (rc < 0) {
 				pr_err("%s: bt_power gpio config failed\n",
 					__func__);

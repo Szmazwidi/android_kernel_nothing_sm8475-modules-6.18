@@ -1,0 +1,110 @@
+{
+  "crc": "0xf7519f9c",
+  "device": "b3e1351d638cd773f27456c7c43dc8cd06bc8ae6",
+  "export": "btpower_pong_bt_en_if_idle",
+  "kernel": "c3520594aa3bd0c0ea1bb37a20e61e204aaf222c",
+  "kleaf_targets": [
+    "//devices/pong618/btCLS33:btCLS33",
+    "//devices/pong618/cnssCLS32:wireless407"
+  ],
+  "modules": {
+    "btpower.ko": {
+      "abi": {
+        "exports": 4,
+        "imports": 95,
+        "kcfi": 0,
+        "ver": 96
+      },
+      "depends": [
+        "pinctrl_msm",
+        "qcom_aoss",
+        "rfkill"
+      ],
+      "id_offset": 67908,
+      "live_id": "654b90d9106f9f9f3ae7f2f9583f0ea558d01aca",
+      "payload_bytes": 146272,
+      "rebuilt_id": "8511199f52fa4329cc6a08ee3cfbb56f64384d50",
+      "rebuilt_stripped_sha256": "97e85b81f3996ac4aafe4bded3039650ba97617bff186bedbb56bb79bb4d4e4e",
+      "signed_sha256": "20f5abf6ba0e65f5555c65324a2a2842bb4b9dabd63899c33ba296acda498579",
+      "symbol_providers": {
+        "pinctrl_msm": 1,
+        "qcom_aoss": 3,
+        "rfkill": 5,
+        "vmlinux": 87
+      }
+    },
+    "cnss2.ko": {
+      "abi": {
+        "exports": 81,
+        "imports": 359,
+        "kcfi": 5,
+        "ver": 360
+      },
+      "depends": [
+        "btpower",
+        "cmd_db",
+        "cnss_plat_ipc_qmi_svc",
+        "cnss_utils",
+        "mhi",
+        "pci_msm_drv",
+        "qcom_aoss",
+        "qcom_ramdump",
+        "qmi_helpers",
+        "wlan_firmware_service"
+      ],
+      "id_offset": 406952,
+      "live_id": "2a5eabf58c968e517a1106410a28e5b6b17f5811",
+      "payload_bytes": 973912,
+      "rebuilt_id": "effbe969475245a0a27e2381973f2bfa244a62ef",
+      "rebuilt_stripped_sha256": "f9153bb59ff2f5e3cb3775de28531aa2e0d1d432d3c4650bd38f34ab23111550",
+      "signed_sha256": "cbca5a078267d1479066e3d35ebbb5b22fe47b7d121249c6c61db5a8eac15728",
+      "symbol_providers": {
+        "btpower": 1,
+        "cmd_db": 2,
+        "cnss_plat_ipc_qmi_svc": 5,
+        "cnss_utils": 2,
+        "mhi": 26,
+        "pci_msm_drv": 9,
+        "qcom_aoss": 3,
+        "qcom_ramdump": 3,
+        "qmi_helpers": 8,
+        "vmlinux": 225,
+        "wlan_firmware_service": 76
+      }
+    }
+  },
+  "original_device_patches": {
+    "patches/pong618/archive/B03-bt-en-arbitration.patch": "4c0e60eb06353ca5474af8bf0c0b849621c1844c9ad2299ebe56d17f5d8bda6d",
+    "patches/pong618/archive/B03-cnss-pci-bt-en-read.patch": "a8cf3a6e2fc44d30ce6c5468df42758aef3810b9bfdc88e943b67549d94e5c6a"
+  },
+  "provider": "//devices/pong618/build:prov_bt541_bt541",
+  "release": "6.18.66",
+  "scope": "Both modules are already live on build 311. Two Kleaf module targets using the R7 cache reproduce both ELF payloads apart from their GNU build IDs. The archived patches are included in these sources. Warm Bluetooth restart and radio suspend qualification remain open.",
+  "source_sha256": {
+    "btCLS33/include/btpower.h": "3d24962d9dc78ba3a18b08050c0e6705747002c83c4f55ba0cca238f279817b1",
+    "btCLS33/pwr/btpower.c": "044d59cb4b5b99bd5de24d6886aff8f94a500361e0cf4c3462907719ca84e768",
+    "cnssCLS32/drivers/net/wireless/cnss2/main.h": "ba88196cfb4349bb04e02b776e4733c0645d376ca0efb1f836077042aaa0ad97",
+    "cnssCLS32/drivers/net/wireless/cnss2/pci.c": "a98796aac50cb9fec3b2110aa76c0254e23f6583e8f64ca462e9114e53d34679",
+    "cnssCLS32/drivers/net/wireless/cnss2/power.c": "97eecc7f99f1a241c8ceb2c0ccbc1de137639efa94de952a95811c0bff131034",
+    "cnssCLS32/include/linux/btpower.h": "cc2706fc66eeb57b2e45fffe618ba8dbcb4b0099b045b7748a02e30c22089a82"
+  },
+  "tested": "Pong LineageOS 24.0 build 311",
+  "upstream_bases": {
+    "n510kernel": {
+      "commit": "673fc11462a0cdb264230c136a964583cceec798",
+      "url": "https://github.com/Szmazwidi/android_kernel_nothing_sm8475"
+    },
+    "rmodules": {
+      "commit": "c3cb974e3a32ea2824918edc72a96620c08c1825",
+      "url": "https://github.com/redducc/kernel_nothing_pong-modules"
+    }
+  },
+  "upstream_files": {
+    "btCLS33/include/btpower.h": "rmodules",
+    "btCLS33/pwr/btpower.c": "rmodules",
+    "cnssCLS32/drivers/net/wireless/cnss2/main.h": "n510kernel",
+    "cnssCLS32/drivers/net/wireless/cnss2/pci.c": "n510kernel",
+    "cnssCLS32/drivers/net/wireless/cnss2/power.c": "rmodules",
+    "cnssCLS32/include/linux/btpower.h": "n510kernel"
+  }
+}
