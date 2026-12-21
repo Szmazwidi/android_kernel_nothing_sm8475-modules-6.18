@@ -8,6 +8,20 @@ nine common-kernel overrides. The kernel source is pinned at
 [c3520594](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/c3520594aa3bd0c0ea1bb37a20e61e204aaf222c).
 A full clean build of the combined public repositories remains unverified.
 
+**UFS on 6.18.66.** The [monitor](ufs-reboot39/drivers/ufs/host/ufs-qcom-pong-perf.h)
+uses the Pong V7 change at all four scheduling sites. It reads the window
+once per decision and waits at least one tick. With the default 30 ms
+setting at 250 Hz, measured start intervals on build 311 were about 36 ms
+under load. Both CPU groups released their latency requests after I/O.
+The zero-window case was checked on the host only.
+
+Keep the [submitter CPU selection](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/15c36d6eded1c80115db48917a248cbb7e4e0c1d).
+Compare [redducc's UFS implementation](https://github.com/redducc-stuff/kernel_nothing_pong/blob/9abfbb2a2c26cb44ca0750c9ad4a157e6484f26c/drivers/ufs/host/ufs-qcom.c#L2944-L3027).
+A read issued on CPU 0 after insertion on CPU 5 kept the 44 µs vote on
+CPUs 4–7. The trace covers group selection, with no energy or throughput
+claim. The device entered HIBERN8 through the well-known LUN while the
+host runtime PM counter stayed at zero.
+
 **Direct sensor channels on ARM64.** Build `frpc-legacy-sdsp.ko` from
 [this source](frpcLegacyCLS10/src/adsprpc.c) for the sensor DSP. Keep the
 existing module signing identity, access policy and load lists. The matching

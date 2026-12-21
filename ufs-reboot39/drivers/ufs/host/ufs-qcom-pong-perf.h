@@ -221,7 +221,7 @@ static void pong_perf_mon_work(struct work_struct *work)
 	if (!n && READ_ONCE(p->hba->outstanding_reqs)) {
 		/* no new request in the window but one still in flight: keep the votes */
 		mutex_unlock(&p->lock);
-		queue_delayed_work(p->wq, &p->mon_work, msecs_to_jiffies(pong_window_ms));
+		queue_delayed_work(p->wq, &p->mon_work, max_t(unsigned long, 1, msecs_to_jiffies(READ_ONCE(pong_window_ms))));
 		return;
 	}
 	if (!n) {
@@ -235,7 +235,7 @@ static void pong_perf_mon_work(struct work_struct *work)
 		smp_mb__after_atomic();
 		/* a request may have come in after the xchg above */
 		if (atomic_read(&p->reqs) && !test_and_set_bit(0, &p->mon_armed))
-			queue_delayed_work(p->wq, &p->mon_work, msecs_to_jiffies(pong_window_ms));
+			queue_delayed_work(p->wq, &p->mon_work, max_t(unsigned long, 1, msecs_to_jiffies(READ_ONCE(pong_window_ms))));
 		return;
 	}
 	if (!READ_ONCE(pong_qos) && READ_ONCE(p->voted)) {
@@ -296,7 +296,7 @@ static void pong_perf_mon_work(struct work_struct *work)
 	if (!READ_ONCE(pong_irq_prime))
 		pong_perf_set_irq(p, false);
 	mutex_unlock(&p->lock);
-	queue_delayed_work(p->wq, &p->mon_work, msecs_to_jiffies(pong_window_ms));
+	queue_delayed_work(p->wq, &p->mon_work, max_t(unsigned long, 1, msecs_to_jiffies(READ_ONCE(pong_window_ms))));
 }
 
 /* Issue path: called with hba->outstanding_lock held and IRQs off. cpu = CPU that queued the request. */
@@ -313,7 +313,7 @@ static void pong_perf_on_request(struct ufs_hba *hba, int cpu)
 	    !test_and_set_bit(g, &p->pending))
 		queue_work(p->wq, &p->vote_work);
 	if (!test_bit(0, &p->mon_armed) && !test_and_set_bit(0, &p->mon_armed))
-		queue_delayed_work(p->wq, &p->mon_work, msecs_to_jiffies(pong_window_ms));
+		queue_delayed_work(p->wq, &p->mon_work, max_t(unsigned long, 1, msecs_to_jiffies(READ_ONCE(pong_window_ms))));
 }
 
 static void pong_perf_setup_xfer_req(struct ufs_hba *hba, int tag, bool is_scsi_cmd)
