@@ -17,6 +17,9 @@
 #include <linux/reboot.h>
 #include <linux/rpmsg.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/math64.h>
+#include <linux/limits.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
@@ -283,7 +286,6 @@ struct battery_charger_notify_msg {
 };
 
 #ifdef NT_CHG
-static int key_info_num = 0;
 static int usb_temp_type[7] = {1,2,3,4,5,6,7};
 static int param[10] = {0,0,0,0,0,0,0,0,0,0};
 struct battman_get_logs_resp {
@@ -391,11 +393,108 @@ struct psy_state {
 	u32			opcode_set;
 };
 
+/* Correlate replies with the serialized synchronous request. */
+struct pong_bat_pending {
+	bool active;
+	bool property;
+	u32 opcode;
+	u32 property_id;
+};
+
+static bool pong_bat_property_opcode(u32 opcode)
+{
+	return opcode >= BC_BATTERY_STATUS_GET && opcode <= BC_WLS_STATUS_SET;
+}
+
+static bool pong_bat_reply_matches(const struct pong_bat_pending *p,
+			u32 owner, u32 opcode, bool has_property, u32 property_id)
+{
+	return p->active && owner == MSG_OWNER_BC && p->opcode == opcode &&
+		p->property == has_property &&
+		(!has_property || p->property_id == property_id);
+}
+
+/* Replay intent is not proof of a physical limit. Failed reductions must
+ * not be replaced by an older, less restrictive acknowledged request.
+ * All accesses are serialized by limits_lock.
+ */
+struct pong_bat_limit {
+	bool valid;
+	u32 value;
+};
+
+enum pong_bat_fcc_origin {
+	PONG_FCC_THERMAL,
+	PONG_FCC_RESTRICT,
+	PONG_FCC_REPLAY,
+};
+
+/* A failed reduction is still a constraint on other request origins.
+ * Only a new acknowledged request by the same origin supersedes it.
+ * This is local intent, not proof of enforcement by the firmware.
+ */
+static void pong_bat_update_pending(struct pong_bat_limit *pending,
+				    u32 requested, u32 previous, int rc)
+{
+	u32 ceiling = pending->valid ? pending->value : previous;
+
+	if (!rc) {
+		pending->valid = false;
+	} else if ((rc == -ETIMEDOUT || rc == -ENOTCONN || rc == -EIO) &&
+		   requested < ceiling) {
+		pending->valid = true;
+		pending->value = requested;
+	}
+}
+
+static u32 pong_bat_pending_cap(u32 value,
+				const struct pong_bat_limit *thermal,
+				const struct pong_bat_limit *restrict_limit,
+				enum pong_bat_fcc_origin origin)
+{
+	if (origin != PONG_FCC_THERMAL && thermal->valid && thermal->value < value)
+		value = thermal->value;
+	if (origin != PONG_FCC_RESTRICT && restrict_limit->valid &&
+	    restrict_limit->value < value)
+		value = restrict_limit->value;
+	return value;
+}
+
+static void pong_bat_remember_limit(struct pong_bat_limit *limit, u32 value,
+				    int rc, u32 previous_fcc)
+{
+	u32 ceiling = limit->valid ? limit->value : previous_fcc;
+
+	/* Only transport uncertainty can preserve an unacknowledged reduction.
+	 * Never treat an explicit rejection or a failed increase as success.
+	 */
+	if (!rc || ((rc == -ETIMEDOUT || rc == -ENOTCONN || rc == -EIO) &&
+		    value < ceiling)) {
+		limit->value = value;
+		limit->valid = true;
+	}
+}
+
+/* Input: microamps and microvolts. Output: signed microwatts. */
+static int pong_bat_power_uw(u32 current_raw, u32 voltage_uv, int *out)
+{
+	s64 power;
+
+	if (!voltage_uv || voltage_uv > INT_MAX)
+		return -ENODATA;
+	power = div_s64((s64)(s32)current_raw * voltage_uv, 1000000);
+	if (power > INT_MAX || power < INT_MIN)
+		return -ERANGE;
+	*out = (int)power;
+	return 0;
+}
+
 struct battery_chg_dev {
 	struct device			*dev;
 	struct class			battery_class;
 	struct pmic_glink_client	*client;
 	struct mutex			rw_lock;
+	struct mutex			limits_lock;
 	struct rw_semaphore		state_sem;
 	struct completion		ack;
 	struct completion		fw_buf_ack;
@@ -416,6 +515,7 @@ struct battery_chg_dev {
 	struct work_struct		battery_check_work;
 #ifdef NT_CHG
 	struct work_struct		nt_update_event;
+	struct proc_dir_entry		*nt_chg_proc_dir;
 #endif
 	int				fake_soc;
 	bool				block_tx;
@@ -429,8 +529,9 @@ struct battery_chg_dev {
 	struct notifier_block		reboot_notifier;
 	u32				thermal_fcc_ua;
 	u32				restrict_fcc_ua;
-	u32				last_fcc_ua;
-	u32				usb_icl_ua;
+	struct pong_bat_limit		replay_fcc;
+	struct pong_bat_limit			pending_thermal_fcc;
+	struct pong_bat_limit			pending_restrict_fcc;
 	u32				thermal_fcc_step;
 	u32				connector_type;
 	u32				usb_prev_mode;
@@ -441,6 +542,11 @@ struct battery_chg_dev {
 
 	struct delayed_work 	nt_update_status_work;
 	struct wakeup_source *chg_wake;
+	bool input_present;
+	int previous_capacity;
+#ifdef NT_CHG
+	unsigned int key_info_count;
+#endif
 	int nt_abnormal_status_val;
 	int notify_usbinovp_flag;
 	int notify_usbinovp_count;
@@ -449,7 +555,11 @@ struct battery_chg_dev {
 	bool				nt_charge_pump_abnormal;
 	bool				nt_charge_full_temp_abnormal;
 	u32				is_aging_test;
-	bool				error_prop;
+	spinlock_t			ack_lock;
+	struct pong_bat_pending		pending;
+	int				ack_result;
+	u32				ack_value;
+	u32				ack_epoch;
 };
 
 static const int battery_prop_map[BATT_PROP_MAX] = {
@@ -730,60 +840,129 @@ static int battery_chg_fw_write(struct battery_chg_dev *bcdev, void *data,
 	return rc;
 }
 
+/* Caller holds state_sem for write. Invalidate the current transport epoch. */
+static void pong_bat_abort_xfer(struct battery_chg_dev *bcdev)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&bcdev->ack_lock, flags);
+	bcdev->ack_epoch++;
+	if (bcdev->pending.active) {
+		bcdev->ack_result = -ENOTCONN;
+		bcdev->pending.active = false;
+		complete(&bcdev->ack);
+	}
+	spin_unlock_irqrestore(&bcdev->ack_lock, flags);
+}
+
+static int battery_chg_xfer(struct battery_chg_dev *bcdev, void *data,
+				int len, u32 *fresh_value)
+{
+	const struct pmic_glink_hdr *hdr = data;
+	const struct battery_charger_req_msg *req = data;
+	unsigned long flags;
+	bool property;
+	u32 epoch;
+	int rc;
+
+	/* Keep the laboratory allowlist unchanged, including while offline. */
+	if (!pong417_telemetry_allowed(data, len))
+		return -EOPNOTSUPP;
+	property = pong_bat_property_opcode(hdr->opcode);
+	if (property && len != sizeof(*req))
+		return -EINVAL;
+	if (fresh_value && !((hdr->opcode == BC_BATTERY_STATUS_GET &&
+	    (req->property_id == BATT_CURR_NOW || req->property_id == BATT_VOLT_NOW)) ||
+	    (hdr->opcode == BC_USB_STATUS_GET &&
+	    (req->property_id == USB_ONLINE || req->property_id == USB_ADAP_TYPE))))
+		return -EINVAL;
+
+	/* Serialize senders before taking state_sem. Do not retain state_sem
+	 * while waiting for RX: SSR/PDR callbacks hold provider client_lock.
+	 */
+	mutex_lock(&bcdev->rw_lock);
+	down_read(&bcdev->state_sem);
+	if (!bcdev->initialized) {
+		rc = -ENODEV;
+		goto unlock_state;
+	}
+	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN ||
+	    (bcdev->debug_battery_detected && bcdev->block_tx)) {
+		/* Retain the existing cached-read fallback. Never fake notify ACK. */
+		rc = !fresh_value && (hdr->opcode == BC_BATTERY_STATUS_GET ||
+		     hdr->opcode == BC_USB_STATUS_GET ||
+		     hdr->opcode == BC_WLS_STATUS_GET ||
+		     hdr->opcode == BC_WLS_FW_GET_VERSION) ? 0 : -ENOTCONN;
+		goto unlock_state;
+	}
+
+	spin_lock_irqsave(&bcdev->ack_lock, flags);
+	epoch = bcdev->ack_epoch;
+	reinit_completion(&bcdev->ack);
+	bcdev->pending = (struct pong_bat_pending) {
+		.active = true, .property = property, .opcode = hdr->opcode,
+		.property_id = property ? req->property_id : 0,
+	};
+	bcdev->ack_result = -ETIMEDOUT;
+	spin_unlock_irqrestore(&bcdev->ack_lock, flags);
+
+	rc = pong417_telemetry_write(bcdev->client, data, len);
+	up_read(&bcdev->state_sem);
+	if (!rc) {
+		if (!wait_for_completion_timeout(&bcdev->ack,
+					msecs_to_jiffies(BC_WAIT_TIME_MS))) {
+			pr_err("Error, timed out sending message\n");
+			rc = -ETIMEDOUT;
+		} else {
+			spin_lock_irqsave(&bcdev->ack_lock, flags);
+			rc = epoch == bcdev->ack_epoch ? bcdev->ack_result : -ENOTCONN;
+			if (!rc && fresh_value)
+				*fresh_value = bcdev->ack_value;
+			spin_unlock_irqrestore(&bcdev->ack_lock, flags);
+		}
+	}
+	spin_lock_irqsave(&bcdev->ack_lock, flags);
+	bcdev->pending.active = false;
+	spin_unlock_irqrestore(&bcdev->ack_lock, flags);
+	mutex_unlock(&bcdev->rw_lock);
+	return rc;
+
+unlock_state:
+	up_read(&bcdev->state_sem);
+	mutex_unlock(&bcdev->rw_lock);
+	return rc;
+}
+
 static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 				int len)
 {
+	return battery_chg_xfer(bcdev, data, len, NULL);
+}
+
+static int pong_bat_read_fresh(struct battery_chg_dev *bcdev, u32 opcode,
+			       u32 id, u32 *value)
+{
+	struct battery_charger_req_msg req = { 0 };
+
+	req.hdr.owner = MSG_OWNER_BC;
+	req.hdr.type = MSG_TYPE_REQ_RESP;
+	req.hdr.opcode = opcode;
+	req.property_id = id;
+	return battery_chg_xfer(bcdev, &req, sizeof(req), value);
+}
+
+static int pong_bat_get_power(struct battery_chg_dev *bcdev, int *value)
+{
+	u32 current_raw, voltage_uv;
 	int rc;
 
-	/*
-	 * When the subsystem goes down, it's better to return the last
-	 * known values until it comes back up. Hence, return 0 so that
-	 * pong417_telemetry_write() is not attempted until pmic glink is up.
-	 */
-	down_read(&bcdev->state_sem);
-	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
-		pr_debug("glink state is down\n");
-		up_read(&bcdev->state_sem);
-		return 0;
-	}
-
-	if (bcdev->debug_battery_detected && bcdev->block_tx) {
-		up_read(&bcdev->state_sem);
-		return 0;
-	}
-
-	mutex_lock(&bcdev->rw_lock);
-	reinit_completion(&bcdev->ack);
-	bcdev->error_prop = false;
-	rc = pong417_telemetry_write(bcdev->client, data, len);
-	if (!rc) {
-		rc = wait_for_completion_timeout(&bcdev->ack,
-					msecs_to_jiffies(BC_WAIT_TIME_MS));
-		if (!rc) {
-			pr_err("Error, timed out sending message\n");
-			up_read(&bcdev->state_sem);
-			mutex_unlock(&bcdev->rw_lock);
-			return -ETIMEDOUT;
-		}
-		rc = 0;
-
-		/*
-		 * In case the opcode used is not supported, the remote
-		 * processor might ack it immediately with a return code indicating
-		 * an error. This additional check is to check if such an error has
-		 * happened and return immediately with error in that case. This
-		 * avoids wasting time waiting in the above timeout condition for this
-		 * type of error.
-		 */
-		if (bcdev->error_prop) {
-			bcdev->error_prop = false;
-			rc = -ENODATA;
-		}
-	}
-	mutex_unlock(&bcdev->rw_lock);
-	up_read(&bcdev->state_sem);
-
-	return rc;
+	rc = pong_bat_read_fresh(bcdev, BC_BATTERY_STATUS_GET, BATT_CURR_NOW, &current_raw);
+	if (rc)
+		return rc == -ENOTCONN ? -ENODATA : rc;
+	rc = pong_bat_read_fresh(bcdev, BC_BATTERY_STATUS_GET, BATT_VOLT_NOW, &voltage_uv);
+	if (rc)
+		return rc == -ENOTCONN ? -ENODATA : rc;
+	return pong_bat_power_uw(current_raw, voltage_uv, value);
 }
 
 static int write_property_id(struct battery_chg_dev *bcdev,
@@ -891,12 +1070,13 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
 		return;
 	}
 	atomic_set(&bcdev->state, state);
-	up_write(&bcdev->state_sem);
-
-	if (state == PMIC_GLINK_STATE_UP)
+	if (state == PMIC_GLINK_STATE_UP) {
 		schedule_work(&bcdev->subsys_up_work);
-	else if (state == PMIC_GLINK_STATE_DOWN)
+	} else if (state == PMIC_GLINK_STATE_DOWN) {
+		pong_bat_abort_xfer(bcdev);
 		bcdev->notify_en = false;
+	}
+	up_write(&bcdev->state_sem);
 }
 
 /**
@@ -984,27 +1164,64 @@ int qti_battery_charger_set_prop(const char *name,
 }
 EXPORT_SYMBOL(qti_battery_charger_set_prop);
 
-static bool validate_message(struct battery_chg_dev *bcdev,
-			struct battery_charger_resp_msg *resp_msg, size_t len)
+#define MODEL_DEBUG_BOARD	"Debug_Board"
+
+/* Called under ack_lock: disarm before waking the waiter. */
+static void pong_bat_complete_locked(struct battery_chg_dev *bcdev, int rc)
 {
-	if (len != sizeof(*resp_msg)) {
-		pr_err("Incorrect response length %zu for opcode %#x\n", len,
-			resp_msg->hdr.opcode);
-		return false;
-	}
-
-	if (resp_msg->ret_code) {
-		pr_err_ratelimited("Error in response for opcode %#x prop_id %u, rc=%d\n",
-			resp_msg->hdr.opcode, resp_msg->property_id,
-			(int)resp_msg->ret_code);
-		bcdev->error_prop = true;
-		return false;
-	}
-
-	return true;
+	bcdev->ack_result = rc;
+	bcdev->pending.active = false;
+	complete(&bcdev->ack);
 }
 
-#define MODEL_DEBUG_BOARD	"Debug_Board"
+static void pong_bat_property_reply(struct battery_chg_dev *bcdev, void *data,
+				   size_t len)
+{
+	const struct battery_charger_resp_msg *r = data;
+	const struct battery_model_resp_msg *model = data;
+	struct psy_state *pst;
+	unsigned long flags;
+	u32 opcode = r->hdr.opcode;
+	bool model_reply = opcode == BC_BATTERY_STATUS_GET && len == sizeof(*model);
+
+	if (len != sizeof(*r) && !model_reply)
+		return;
+	spin_lock_irqsave(&bcdev->ack_lock, flags);
+	if (!pong_bat_reply_matches(&bcdev->pending, r->hdr.owner, opcode,
+				    true, r->property_id))
+		goto out;
+	if (opcode == BC_BATTERY_STATUS_GET || opcode == BC_BATTERY_STATUS_SET)
+		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	else if (opcode == BC_USB_STATUS_GET || opcode == BC_USB_STATUS_SET)
+		pst = &bcdev->psy_list[PSY_TYPE_USB];
+	else
+		pst = &bcdev->psy_list[PSY_TYPE_WLS];
+	if (r->property_id >= pst->prop_count)
+		goto out;
+	if (model_reply) {
+		if (r->property_id != BATT_MODEL_NAME || !pst->model)
+			goto out;
+		memcpy(pst->model, model->model, MAX_STR_LEN);
+		pst->model[MAX_STR_LEN - 1] = '\0';
+		bcdev->debug_battery_detected = !strcmp(pst->model, MODEL_DEBUG_BOARD);
+	} else {
+		if (r->ret_code) {
+			pong_bat_complete_locked(bcdev, -ENODATA);
+			goto out;
+		}
+		if (opcode == BC_BATTERY_STATUS_GET && r->property_id == BATT_MODEL_NAME)
+			goto out;
+		if (opcode == BC_BATTERY_STATUS_GET || opcode == BC_USB_STATUS_GET ||
+		    opcode == BC_WLS_STATUS_GET) {
+			pst->prop[r->property_id] = r->value;
+			bcdev->ack_value = r->value;
+		}
+	}
+	pong_bat_complete_locked(bcdev, 0);
+out:
+	spin_unlock_irqrestore(&bcdev->ack_lock, flags);
+}
+
 static void handle_message(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
 {
@@ -1014,60 +1231,19 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	struct battman_get_registers_resp *get_registers_resp_msg = data;
 	struct battman_abnormal_resp *abnormal_resp_msg = data;
 #endif
-	struct battery_model_resp_msg *model_resp_msg = data;
 	struct wireless_fw_check_resp *fw_check_msg;
 	struct wireless_fw_push_buf_resp *fw_resp_msg;
 	struct wireless_fw_update_status *fw_update_msg;
 	struct wireless_fw_get_version_resp *fw_ver_msg;
-	struct psy_state *pst;
+	unsigned long flags;
 	bool ack_set = false;
 
+	if (pong_bat_property_opcode(resp_msg->hdr.opcode)) {
+		pong_bat_property_reply(bcdev, data, len);
+		return;
+	}
+
 	switch (resp_msg->hdr.opcode) {
-	case BC_BATTERY_STATUS_GET:
-		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
-
-		/* Handle model response uniquely as it's a string */
-		if (pst->model && len == sizeof(*model_resp_msg)) {
-			memcpy(pst->model, model_resp_msg->model, MAX_STR_LEN);
-			ack_set = true;
-			bcdev->debug_battery_detected = !strcmp(pst->model,
-					MODEL_DEBUG_BOARD);
-			break;
-		}
-
-		/* Other response should be of same type as they've u32 value */
-		if (validate_message(bcdev, resp_msg, len) &&
-		    resp_msg->property_id < pst->prop_count) {
-			pst->prop[resp_msg->property_id] = resp_msg->value;
-			ack_set = true;
-		}
-
-		break;
-	case BC_USB_STATUS_GET:
-		pst = &bcdev->psy_list[PSY_TYPE_USB];
-		if (validate_message(bcdev, resp_msg, len) &&
-		    resp_msg->property_id < pst->prop_count) {
-			pst->prop[resp_msg->property_id] = resp_msg->value;
-			ack_set = true;
-		}
-
-		break;
-	case BC_WLS_STATUS_GET:
-		pst = &bcdev->psy_list[PSY_TYPE_WLS];
-		if (validate_message(bcdev, resp_msg, len) &&
-		    resp_msg->property_id < pst->prop_count) {
-			pst->prop[resp_msg->property_id] = resp_msg->value;
-			ack_set = true;
-		}
-
-		break;
-	case BC_BATTERY_STATUS_SET:
-	case BC_USB_STATUS_SET:
-	case BC_WLS_STATUS_SET:
-		if (validate_message(bcdev, data, len))
-			ack_set = true;
-
-		break;
 	case BC_SET_NOTIFY_REQ:
 	case BC_DISABLE_NOTIFY_REQ:
 	case BC_SHUTDOWN_NOTIFY:
@@ -1121,14 +1297,24 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 #ifdef NT_CHG
 	case OEM_GET_LOG_BUFFER:
-		pr_err("adsp_to_kernel_log:%s",get_logs_resp_msg->read_buffer);
+		if (len != sizeof(*get_logs_resp_msg))
+			break;
+		pr_err("adsp_to_kernel_log:%.*s",
+		       (int)sizeof(get_logs_resp_msg->read_buffer),
+		       get_logs_resp_msg->read_buffer);
 		ack_set = true;
 		break;
 	case OEM_GET_REGISTER_BUFFER:
-		pr_err("adsp_to_kernel_log:%s",get_registers_resp_msg->read_buffer);
+		if (len != sizeof(*get_registers_resp_msg))
+			break;
+		pr_err("adsp_to_kernel_log:%.*s",
+		       (int)sizeof(get_registers_resp_msg->read_buffer),
+		       get_registers_resp_msg->read_buffer);
 		ack_set = true;
 		break;
 	case OEM_CHARGE_ABNORMAL:
+		if (len != sizeof(*abnormal_resp_msg))
+			break;
 		bcdev->nt_abnormal_status_val = abnormal_resp_msg->value;
 		schedule_work(&bcdev->nt_update_event);
 		pr_err("nt_abnormal_status_val:%d",bcdev->nt_abnormal_status_val);
@@ -1144,8 +1330,13 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	}
 
-	if (ack_set || bcdev->error_prop)
-		complete(&bcdev->ack);
+	if (ack_set) {
+		spin_lock_irqsave(&bcdev->ack_lock, flags);
+		if (pong_bat_reply_matches(&bcdev->pending, resp_msg->hdr.owner,
+					   resp_msg->hdr.opcode, false, 0))
+			pong_bat_complete_locked(bcdev, 0);
+		spin_unlock_irqrestore(&bcdev->ack_lock, flags);
+	}
 }
 
 static void battery_chg_update_uusb_type(struct battery_chg_dev *bcdev,
@@ -1204,11 +1395,6 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 		pr_err("Failed to read USB_ADAP_TYPE rc=%d\n", rc);
 		return;
 	}
-
-	/* Reset usb_icl_ua whenever USB adapter type changes */
-	if (pst->prop[USB_ADAP_TYPE] != POWER_SUPPLY_USB_TYPE_SDP &&
-	    pst->prop[USB_ADAP_TYPE] != POWER_SUPPLY_USB_TYPE_PD)
-		bcdev->usb_icl_ua = 0;
 
 	pr_debug("usb_adap_type: %u\n", pst->prop[USB_ADAP_TYPE]);
 
@@ -1308,7 +1494,6 @@ static void nt_update_status_function_work(struct work_struct *work)
 					struct battery_chg_dev, nt_update_status_work.work);
 	int rc;
 	int capacity, vbat, vusbin = 0, vwls = 0,Vinput_present = 0;
-	static int	pre_capacity,Vinput_present_pre;
 	struct psy_state *pst = NULL;
 
 	if (!bcdev) {
@@ -1326,9 +1511,9 @@ static void nt_update_status_function_work(struct work_struct *work)
 		vwls = pst->prop[WLS_VOLT_NOW];
 	}
 	Vinput_present = (vwls > PLUGIN_VOLTAGE ||vusbin > PLUGIN_VOLTAGE);
-	if (Vinput_present_pre != Vinput_present) {
+	if (bcdev->input_present != Vinput_present) {
 		pr_info("vwls:%d,vusbin:%d\n", vwls, vusbin);
-		Vinput_present_pre = Vinput_present;
+		bcdev->input_present = Vinput_present;
 		if (Vinput_present) {
 			if (bcdev->chg_wake) {
 				pr_info("chg_wake stay_awake\n");
@@ -1350,14 +1535,14 @@ static void nt_update_status_function_work(struct work_struct *work)
 		capacity = DIV_ROUND_CLOSEST(pst->prop[BATT_CAPACITY], 100);
 		if (rc < 0)
 			pr_info("rc:%d\n", rc);
-		if ((pre_capacity != capacity) || (vbat < LOW_BAT_THR)) {
+		if ((bcdev->previous_capacity != capacity) || (vbat < LOW_BAT_THR)) {
 			pr_info("capacity:%d,Vbat:%d\n", capacity, vbat);
 			if (pst && pst->psy) {
 				power_supply_changed(pst->psy);
 			}
 			pm_wakeup_dev_event(bcdev->dev, 500, true);
 		}
-		pre_capacity = capacity;
+		bcdev->previous_capacity = capacity;
 	}
 #ifdef NT_CHG
 	if(bcdev->nt_abnormal_status_val == NT_NOTIFY_NORMAL)
@@ -1403,12 +1588,12 @@ static void nt_update_status_function_work(struct work_struct *work)
 #endif
 out:
 #ifdef NT_CHG
-	if(key_info_num > KEY_INFO_COUNT)
+	if (bcdev->key_info_count > KEY_INFO_COUNT)
 	{
 		write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],USB_CHARGE_KEY_INFO,NT_GET_CHARGE_KEY_INFO);
-		key_info_num = 0;
+		bcdev->key_info_count = 0;
 	} else {
-		key_info_num++;
+		bcdev->key_info_count++;
 	}
 #endif
 	queue_delayed_work(system_wq, &bcdev->nt_update_status_work,
@@ -1569,12 +1754,12 @@ exit:
 static int nt_otg_enable_show(struct seq_file *m, void *v)
 {
 	struct battery_chg_dev *bcdev = m->private;
-	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
+	struct psy_state *pst;
 	int rc;
-	if((pst == NULL) || (bcdev == NULL))
-	{
-        return -EINVAL;
-	}
+
+	if (!bcdev)
+		return -EINVAL;
+	pst = &bcdev->psy_list[PSY_TYPE_USB];
 	rc = read_property_id(bcdev, pst, NT_OTG_ENABLE);
 	if (rc < 0)
 		return rc;
@@ -1591,40 +1776,25 @@ static ssize_t nt_otg_enable_write(struct file *file, const char __user *buff,
                size_t count, loff_t *ppos)
 {
 	struct battery_chg_dev *bcdev = pde_data(file_inode(file));
-	u8 *buf_tmp = NULL;
-	int buflen = count;
+	char buf[32];
 	u32 val;
-	if(bcdev == NULL)
-	{
-		pr_err("bcdev is NULL\n");
-		return -EINVAL;
-	}
-	if (buflen < 0) {
-		pr_err("proc count fail:%d\n", buflen);
-		return -EINVAL;
-	} else {
-		buf_tmp = (u8 *)kzalloc(buflen * sizeof(u8), GFP_KERNEL);
-		if (buf_tmp == NULL) {
-			pr_err("proc write buf zalloc fail\n");
-			return -ENOMEM;
-		}
-	}
+	int rc;
 
-	if (copy_from_user(buf_tmp, buff, buflen)) {
-		pr_err("proc nt_otg_enable fail\n");
-		goto exit;
-	}
-
-	if (kstrtou32(buf_tmp, 0, &val))
-	{
-		pr_err("kstrtou32 fail\n");
-		goto exit;
-	}
-	pr_err("val:%d\n",val);
-	write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+	if (!bcdev || !count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, buff, count))
+		return -EFAULT;
+	if (memchr(buf, '\0', count))
+		return -EINVAL;
+	buf[count] = '\0';
+	rc = kstrtou32(buf, 0, &val);
+	if (rc)
+		return rc;
+	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
 				NT_OTG_ENABLE, val);
-exit:
-	return buflen;
+	if (rc < 0)
+		return rc;
+	return count;
 }
 
 
@@ -2235,6 +2405,9 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
 	struct pmic_glink_hdr *hdr = data;
 	struct battery_chg_dev *bcdev = priv;
 
+	if (!data || len < sizeof(*hdr) || hdr->owner != MSG_OWNER_BC)
+		return -EINVAL;
+
 	pr_debug("owner: %u type: %u opcode: %#x len: %zu\n", hdr->owner,
 		hdr->type, hdr->opcode, len);
 
@@ -2333,20 +2506,25 @@ static const char *get_usb_type_name(u32 usb_type)
 	return "Unknown";
 }
 
-static int usb_psy_set_icl(struct battery_chg_dev *bcdev, u32 prop_id, int val)
+static int usb_psy_set_icl_locked(struct battery_chg_dev *bcdev, u32 prop_id, int val)
 {
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
-	u32 temp;
+	u32 temp, online, adapter;
 	int rc;
 
-	rc = read_property_id(bcdev, pst, USB_ADAP_TYPE);
-	if (rc < 0) {
-		pr_err("Failed to read prop USB_ADAP_TYPE, rc=%d\n", rc);
+	temp = val < 0 ? UINT_MAX : (u32)val;
+	/* Cached adapter data must not authorize a new ICL transaction. */
+	rc = pong_bat_read_fresh(bcdev, BC_USB_STATUS_GET, USB_ONLINE, &online);
+	if (rc)
 		return rc;
-	}
+	if (online != 1)
+		return -ENOTCONN;
+	rc = pong_bat_read_fresh(bcdev, BC_USB_STATUS_GET, USB_ADAP_TYPE, &adapter);
+	if (rc)
+		return rc;
 
 	/* Allow this only for SDP, CDP or USB_PD and not for other charger types */
-	switch (pst->prop[USB_ADAP_TYPE]) {
+	switch (adapter) {
 	case POWER_SUPPLY_USB_TYPE_SDP:
 
 #ifndef NT_CHG
@@ -2370,18 +2548,24 @@ static int usb_psy_set_icl(struct battery_chg_dev *bcdev, u32 prop_id, int val)
 	 * suspend or unsuspend the input for its use case.
 	 */
 
-	temp = val;
-	if (val < 0)
-		temp = UINT_MAX;
 
 	rc = write_property_id(bcdev, pst, prop_id, temp);
 	if (rc < 0) {
 		pr_err("Failed to set ICL (%u uA) rc=%d\n", temp, rc);
 	} else {
 		pr_debug("Set ICL to %u\n", temp);
-		bcdev->usb_icl_ua = temp;
 	}
 
+	return rc;
+}
+
+static int usb_psy_set_icl(struct battery_chg_dev *bcdev, u32 prop_id, int val)
+{
+	int rc;
+
+	mutex_lock(&bcdev->limits_lock);
+	rc = usb_psy_set_icl_locked(bcdev, prop_id, val);
+	mutex_unlock(&bcdev->limits_lock);
 	return rc;
 }
 
@@ -2477,8 +2661,15 @@ static struct power_supply_desc usb_psy_desc = {
 	.property_is_writeable	= usb_psy_prop_is_writeable,
 };
 
+static u32 pong_bat_effective_fcc(struct battery_chg_dev *bcdev)
+{
+	return bcdev->restrict_chg_en ? min_t(u32, bcdev->thermal_fcc_ua,
+			bcdev->restrict_fcc_ua) : bcdev->thermal_fcc_ua;
+}
+
 static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
-					u32 fcc_ua)
+					u32 fcc_ua, u32 previous_fcc,
+					enum pong_bat_fcc_origin origin)
 {
 	int rc;
 
@@ -2487,23 +2678,25 @@ static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
 	}
 
+	fcc_ua = pong_bat_pending_cap(fcc_ua, &bcdev->pending_thermal_fcc,
+				     &bcdev->pending_restrict_fcc, origin);
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
 				BATT_CHG_CTRL_LIM, fcc_ua);
+	pong_bat_remember_limit(&bcdev->replay_fcc, fcc_ua, rc, previous_fcc);
 	if (rc < 0) {
 		pr_err("Failed to set FCC %u, rc=%d\n", fcc_ua, rc);
 	} else {
 		pr_debug("Set FCC to %u uA\n", fcc_ua);
-		bcdev->last_fcc_ua = fcc_ua;
 	}
 
 	return rc;
 }
 
-static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
+static int battery_psy_set_charge_current_locked(struct battery_chg_dev *bcdev,
 					int val)
 {
 	int rc;
-	u32 fcc_ua, prev_fcc_ua;
+	u32 fcc_ua, prev_fcc_ua, previous_fcc;
 
 	if (!bcdev->num_thermal_levels)
 		return 0;
@@ -2522,15 +2715,29 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 		fcc_ua = bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX]
 				- (bcdev->thermal_fcc_step * val);
 
+	previous_fcc = pong_bat_effective_fcc(bcdev);
 	prev_fcc_ua = bcdev->thermal_fcc_ua;
 	bcdev->thermal_fcc_ua = fcc_ua;
 
-	rc = __battery_psy_set_charge_current(bcdev, fcc_ua);
+	rc = __battery_psy_set_charge_current(bcdev, fcc_ua, previous_fcc,
+					    PONG_FCC_THERMAL);
+	pong_bat_update_pending(&bcdev->pending_thermal_fcc, fcc_ua, prev_fcc_ua, rc);
 	if (!rc)
 		bcdev->curr_thermal_level = val;
 	else
 		bcdev->thermal_fcc_ua = prev_fcc_ua;
 
+	return rc;
+}
+
+static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
+					int val)
+{
+	int rc;
+
+	mutex_lock(&bcdev->limits_lock);
+	rc = battery_psy_set_charge_current_locked(bcdev, val);
+	mutex_unlock(&bcdev->limits_lock);
 	return rc;
 }
 
@@ -2543,6 +2750,8 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	int prop_id, rc;
 
 	pval->intval = -ENODATA;
+	if (prop == POWER_SUPPLY_PROP_POWER_NOW)
+		return pong_bat_get_power(bcdev, &pval->intval);
 
 	/*
 	 * The prop id of TIME_TO_FULL_NOW and TIME_TO_FULL_AVG is same.
@@ -2709,21 +2918,22 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 */
 	msleep(200);
 
-	if (bcdev->last_fcc_ua) {
+	mutex_lock(&bcdev->limits_lock);
+	if (bcdev->replay_fcc.valid) {
 		rc = __battery_psy_set_charge_current(bcdev,
-				bcdev->last_fcc_ua);
+				bcdev->replay_fcc.value, bcdev->replay_fcc.value,
+				PONG_FCC_REPLAY);
 		if (rc < 0)
-			pr_err("Failed to set FCC (%u uA), rc=%d\n",
-				bcdev->last_fcc_ua, rc);
+			pr_err("Failed to replay FCC (%u uA), rc=%d\n",
+				bcdev->replay_fcc.value, rc);
 	}
 
-	if (bcdev->usb_icl_ua) {
-		rc = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
-				bcdev->usb_icl_ua);
-		if (rc < 0)
-			pr_err("Failed to set ICL(%u uA), rc=%d\n",
-				bcdev->usb_icl_ua, rc);
-	}
+	/* An adapter type is not a USB session identifier. Do not replay a
+	 * historical ICL (especially release/raise requests) across GLINK UP.
+	 * Session-scoped restrictive replay requires a separately qualified
+	 * connection identity and reconnect policy before enabling SET.
+	 */
+	mutex_unlock(&bcdev->limits_lock);
 }
 #ifndef NT_CHG
 static int wireless_fw_send_firmware(struct battery_chg_dev *bcdev,
@@ -3106,21 +3316,24 @@ static ssize_t usb_real_type_show(const struct class *c,
 }
 static CLASS_ATTR_RO(usb_real_type);
 
-static ssize_t restrict_cur_store(const struct class *c, const struct class_attribute *attr,
+static ssize_t restrict_cur_store_locked(const struct class *c, const struct class_attribute *attr,
 				const char *buf, size_t count)
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
 	int rc;
-	u32 fcc_ua, prev_fcc_ua;
+	u32 fcc_ua, prev_fcc_ua, previous_fcc;
 
 	if (kstrtou32(buf, 0, &fcc_ua) || fcc_ua > bcdev->thermal_fcc_ua)
 		return -EINVAL;
 
+	previous_fcc = pong_bat_effective_fcc(bcdev);
 	prev_fcc_ua = bcdev->restrict_fcc_ua;
 	bcdev->restrict_fcc_ua = fcc_ua;
 	if (bcdev->restrict_chg_en) {
-		rc = __battery_psy_set_charge_current(bcdev, fcc_ua);
+		rc = __battery_psy_set_charge_current(bcdev, fcc_ua, previous_fcc,
+					    PONG_FCC_RESTRICT);
+		pong_bat_update_pending(&bcdev->pending_restrict_fcc, fcc_ua, prev_fcc_ua, rc);
 		if (rc < 0) {
 			bcdev->restrict_fcc_ua = prev_fcc_ua;
 			return rc;
@@ -3128,6 +3341,19 @@ static ssize_t restrict_cur_store(const struct class *c, const struct class_attr
 	}
 
 	return count;
+}
+
+static ssize_t restrict_cur_store(const struct class *c, const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	ssize_t rc;
+
+	mutex_lock(&bcdev->limits_lock);
+	rc = restrict_cur_store_locked(c, attr, buf, count);
+	mutex_unlock(&bcdev->limits_lock);
+	return rc;
 }
 
 static ssize_t restrict_cur_show(const struct class *c, const struct class_attribute *attr,
@@ -3140,24 +3366,46 @@ static ssize_t restrict_cur_show(const struct class *c, const struct class_attri
 }
 static CLASS_ATTR_RW(restrict_cur);
 
-static ssize_t restrict_chg_store(const struct class *c, const struct class_attribute *attr,
+static ssize_t restrict_chg_store_locked(const struct class *c, const struct class_attribute *attr,
 				const char *buf, size_t count)
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
 	int rc;
-	bool val;
+	bool val, prev;
+	u32 previous_fcc;
 
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+	previous_fcc = pong_bat_effective_fcc(bcdev);
+	prev = bcdev->restrict_chg_en;
 	bcdev->restrict_chg_en = val;
 	rc = __battery_psy_set_charge_current(bcdev, bcdev->restrict_chg_en ?
-			bcdev->restrict_fcc_ua : bcdev->thermal_fcc_ua);
-	if (rc < 0)
+			bcdev->restrict_fcc_ua : bcdev->thermal_fcc_ua, previous_fcc,
+			PONG_FCC_RESTRICT);
+	pong_bat_update_pending(&bcdev->pending_restrict_fcc,
+		val ? bcdev->restrict_fcc_ua : UINT_MAX,
+		prev ? bcdev->restrict_fcc_ua : UINT_MAX, rc);
+	if (rc < 0) {
+		bcdev->restrict_chg_en = prev;
 		return rc;
+	}
 
 	return count;
+}
+
+static ssize_t restrict_chg_store(const struct class *c, const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	ssize_t rc;
+
+	mutex_lock(&bcdev->limits_lock);
+	rc = restrict_chg_store_locked(c, attr, buf, count);
+	mutex_unlock(&bcdev->limits_lock);
+	return rc;
 }
 
 static ssize_t restrict_chg_show(const struct class *c, const struct class_attribute *attr,
@@ -4296,10 +4544,11 @@ static int battery_chg_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct pmic_glink_client_data client_data = { };
 	int rc, i;
+	bool class_registered = false;
+	bool reboot_notifier_registered = false;
 #ifdef NT_CHG
 	struct psy_state *pst;
 	int adsp_init_try = 0;
-	struct proc_dir_entry *nt_chg_proc_dir = NULL;
 #endif
 
 	bcdev = devm_kzalloc(&pdev->dev, sizeof(*bcdev), GFP_KERNEL);
@@ -4341,6 +4590,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&bcdev->rw_lock);
+	mutex_init(&bcdev->limits_lock);
+	spin_lock_init(&bcdev->ack_lock);
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
@@ -4384,7 +4635,10 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	bcdev->reboot_notifier.notifier_call = battery_chg_ship_mode;
 	bcdev->reboot_notifier.priority = 255;
-	register_reboot_notifier(&bcdev->reboot_notifier);
+	rc = register_reboot_notifier(&bcdev->reboot_notifier);
+	if (rc)
+		goto error;
+	reboot_notifier_registered = true;
 #ifdef NT_CHG
 	//wait adsp charge init ok,we can read adsp charge prop
 	pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
@@ -4426,15 +4680,17 @@ static int battery_chg_probe(struct platform_device *pdev)
 		goto error;
 	}
 
+	class_registered = true;
 #ifdef NT_CHG
-	nt_chg_proc_dir =  proc_mkdir("charger", NULL);
-	if(!nt_chg_proc_dir){
+	bcdev->nt_chg_proc_dir = proc_mkdir("charger", NULL);
+	if (!bcdev->nt_chg_proc_dir) {
 		pr_err("proc dir creates failed !!\n");
-		return -ENOMEM;
+		rc = -ENOMEM;
+		goto error;
 	}
-	create_aging_proc_file(bcdev, nt_chg_proc_dir);
+	create_aging_proc_file(bcdev, bcdev->nt_chg_proc_dir);
 	for (i = 0; i < ARRAY_SIZE(entries); i++) {
-		if (!proc_create_data(entries[i].name, 0666, nt_chg_proc_dir, &(entries[i].fops), bcdev)){
+		if (!proc_create_data(entries[i].name, 0666, bcdev->nt_chg_proc_dir, &(entries[i].fops), bcdev)){
 			pr_info("%s: create /proc/charger/%s failed\\n",__func__, entries[i].name);
 		}
 	}
@@ -4463,14 +4719,25 @@ error:
 	down_write(&bcdev->state_sem);
 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
 	bcdev->initialized = false;
+	pong_bat_abort_xfer(bcdev);
 	up_write(&bcdev->state_sem);
+	/* Drain the serialized request before unregistering the GLINK client. */
+	mutex_lock(&bcdev->rw_lock);
+	mutex_unlock(&bcdev->rw_lock);
 
-	pmic_glink_unregister_client(bcdev->client);
+	if (reboot_notifier_registered)
+		unregister_reboot_notifier(&bcdev->reboot_notifier);
+#ifdef NT_CHG
+	if (bcdev->nt_chg_proc_dir)
+		proc_remove(bcdev->nt_chg_proc_dir);
+	cancel_work_sync(&bcdev->nt_update_event);
+#endif
+	if (class_registered)
+		class_unregister(&bcdev->battery_class);
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->battery_check_work);
-	complete(&bcdev->ack);
-	unregister_reboot_notifier(&bcdev->reboot_notifier);
+	pmic_glink_unregister_client(bcdev->client);
 reg_error:
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
@@ -4484,19 +4751,31 @@ static void battery_chg_remove(struct platform_device *pdev)
 	down_write(&bcdev->state_sem);
 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
 	bcdev->initialized = false;
+	pong_bat_abort_xfer(bcdev);
 	up_write(&bcdev->state_sem);
+	/* Drain the serialized request before unregistering the GLINK client. */
+	mutex_lock(&bcdev->rw_lock);
+	mutex_unlock(&bcdev->rw_lock);
 
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
 
+	unregister_reboot_notifier(&bcdev->reboot_notifier);
+#ifdef NT_CHG
+	if (bcdev->nt_chg_proc_dir)
+		proc_remove(bcdev->nt_chg_proc_dir);
+	cancel_work_sync(&bcdev->nt_update_event);
+#endif
+	cancel_delayed_work_sync(&bcdev->nt_update_status_work);
+	cancel_work_sync(&bcdev->subsys_up_work);
+	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_work_sync(&bcdev->battery_check_work);
+	if (bcdev->chg_wake)
+		wakeup_source_unregister(bcdev->chg_wake);
 	device_init_wakeup(bcdev->dev, false);
 	debugfs_remove_recursive(bcdev->debugfs_dir);
 	class_unregister(&bcdev->battery_class);
 	pmic_glink_unregister_client(bcdev->client);
-	cancel_work_sync(&bcdev->subsys_up_work);
-	cancel_work_sync(&bcdev->usb_type_work);
-	cancel_work_sync(&bcdev->battery_check_work);
-	unregister_reboot_notifier(&bcdev->reboot_notifier);
 
 	return;
 }

@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"PMIC_GLINK: %s: " fmt, __func__
 
+#include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -49,7 +50,8 @@
  * @rx_list:		list for rx messages
  * @dev_list:		list for pmic_glink_dev_list
  * @state:		indicates when remote subsystem is up/down
- * @prev_state:		previous state of remote subsystem
+ * @announce_bind:	current endpoint can report UP, protected by client_lock
+ * @clients_down:	DOWN has already been published to the clients
  * @child_probed:	indicates when the children are probed
  * @log_filter:		message owner filter for logging
  * @log_enable:		enables message logging
@@ -62,7 +64,6 @@
  * @pdr_handle:		handle to PDR notifier
  * @pdr_service_name:	protection domain service name
  * @pdr_path_name:	protection domain path name
- * @pdr_state:		protection domain service state
  */
 struct pmic_glink_dev {
 	struct rpmsg_device	*rpdev;
@@ -78,9 +79,11 @@ struct pmic_glink_dev {
 	struct work_struct	init_work;
 	struct workqueue_struct	*rx_wq;
 	struct list_head	rx_list;
+	u64			rx_seq; /* protected by rx_lock */
 	struct list_head	dev_list;
 	atomic_t		state;
-	atomic_t		prev_state;
+	bool			announce_bind;
+	bool			clients_down;
 	bool			child_probed;
 	u32			log_filter;
 	bool			log_enable;
@@ -91,7 +94,6 @@ struct pmic_glink_dev {
 	void			*pdr_handle;
 	const char		*pdr_service_name;
 	const char		*pdr_path_name;
-	atomic_t		pdr_state;
 };
 
 /**
@@ -112,6 +114,11 @@ struct pmic_glink_client {
 	const char		*name;
 	u32			id;
 	struct mutex		lock;
+	/* Protected by pgdev->client_lock; owner stays reserved until drain. */
+	struct completion	rx_idle;
+	unsigned int		rx_inflight;
+	bool			unregistering;
+	u64			rx_after_seq; /* immutable after IDR publication */
 	void			*priv;
 	int			(*msg_cb)(void *priv, void *data, size_t len);
 	struct list_head	node;
@@ -122,22 +129,63 @@ struct pmic_glink_client {
 struct pmic_glink_buf {
 	struct list_head	node;
 	size_t			len;
+	u64			rx_seq;
 	u8			buf[];
 };
 
+/*
+ * rx_seq records enqueue order, not a wire transaction ID. An owner that
+ * is registered again must not receive frames queued before publication.
+ * Caller of the cutoff helper holds client_lock; the RX worker never
+ * holds rx_lock while acquiring client_lock.
+ */
+static u64 pmic_glink_rx_cutoff(struct pmic_glink_dev *pgdev)
+{
+	unsigned long flags;
+	u64 seq;
+
+	spin_lock_irqsave(&pgdev->rx_lock, flags);
+	seq = pgdev->rx_seq;
+	spin_unlock_irqrestore(&pgdev->rx_lock, flags);
+
+	return seq;
+}
+
+/* Valid for distances below half the u64 sequence space, including wrap. */
+static bool pmic_glink_rx_is_new(u64 seq, u64 cutoff)
+{
+	u64 delta = seq - cutoff;
+
+	return delta != 0 && delta < (1ULL << 63);
+}
+
 static LIST_HEAD(pmic_glink_dev_list);
 static DEFINE_MUTEX(pmic_glink_dev_lock);
+/* RPMSG RX runs in atomic context. Clearing drvdata under this lock
+ * closes admission before the last accepted RX work is drained.
+ */
+static DEFINE_SPINLOCK(pmic_glink_endpoint_lock);
 
 static void pmic_glink_notify_clients(struct pmic_glink_dev *pgdev,
 					enum pmic_glink_state state)
 {
 	struct pmic_glink_client *pos;
+	bool down = state == PMIC_GLINK_STATE_DOWN;
 
 	pm_stay_awake(pgdev->dev);
 
 	mutex_lock(&pgdev->client_lock);
+	/* A DOWN received after probe supersedes that probe's pending UP. */
+	if (!down && (!pgdev->announce_bind || !atomic_read(&pgdev->state)))
+		goto unlock;
+	pgdev->announce_bind = false;
+	if (pgdev->clients_down == down)
+		goto unlock;
+
+	WRITE_ONCE(pgdev->clients_down, down);
 	list_for_each_entry(pos, &pgdev->client_dev_list, node)
 		pos->state_cb(pos->priv, state);
+unlock:
 	mutex_unlock(&pgdev->client_lock);
 
 	pm_relax(pgdev->dev);
@@ -155,7 +203,6 @@ static int pmic_glink_ssr_notifier_cb(struct notifier_block *nb,
 
 	switch (code) {
 	case QCOM_SSR_BEFORE_SHUTDOWN:
-		atomic_set(&pgdev->prev_state, code);
 		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
@@ -184,7 +231,6 @@ static void pmic_glink_pdr_notifier_cb(int state, char *service_name,
 		pmic_glink_dbg(pgdev, "PD state down for %s\n",
 				pgdev->pdr_service_name);
 		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
-		atomic_set(&pgdev->pdr_state, state);
 		break;
 	case SERVREG_SERVICE_STATE_UP:
 		/*
@@ -202,16 +248,13 @@ static void pmic_glink_pdr_notifier_cb(int state, char *service_name,
 
 static struct pmic_glink_dev *get_pmic_glink_from_dev(struct device *dev)
 {
-	struct pmic_glink_dev *tmp, *pos;
+	struct pmic_glink_dev *pos;
 
-	mutex_lock(&pmic_glink_dev_lock);
-	list_for_each_entry_safe(pos, tmp, &pmic_glink_dev_list, dev_list) {
-		if (pos->dev == dev) {
-			mutex_unlock(&pmic_glink_dev_lock);
+	lockdep_assert_held(&pmic_glink_dev_lock);
+	list_for_each_entry(pos, &pmic_glink_dev_list, dev_list) {
+		if (pos->dev == dev)
 			return pos;
-		}
 	}
-	mutex_unlock(&pmic_glink_dev_lock);
 
 	return NULL;
 }
@@ -219,16 +262,13 @@ static struct pmic_glink_dev *get_pmic_glink_from_dev(struct device *dev)
 static struct pmic_glink_dev *get_pmic_glink_from_rpdev(
 						struct rpmsg_device *rpdev)
 {
-	struct pmic_glink_dev *tmp, *pos;
+	struct pmic_glink_dev *pos;
 
-	mutex_lock(&pmic_glink_dev_lock);
-	list_for_each_entry_safe(pos, tmp, &pmic_glink_dev_list, dev_list) {
-		if (!strcmp(rpdev->id.name, pos->channel_name)) {
-			mutex_unlock(&pmic_glink_dev_lock);
+	lockdep_assert_held(&pmic_glink_dev_lock);
+	list_for_each_entry(pos, &pmic_glink_dev_list, dev_list) {
+		if (!strcmp(rpdev->id.name, pos->channel_name))
 			return pos;
-		}
 	}
-	mutex_unlock(&pmic_glink_dev_lock);
 
 	return NULL;
 }
@@ -252,7 +292,8 @@ int pmic_glink_write(struct pmic_glink_client *client, void *data,
 
 	down_read(&client->pgdev->rpdev_sem);
 
-	if (!client->pgdev->rpdev || !atomic_read(&client->pgdev->state)) {
+	if (!client->pgdev->rpdev || !atomic_read(&client->pgdev->state) ||
+	    READ_ONCE(client->pgdev->clients_down)) {
 		pr_err("Error in sending data for client %s\n", client->name);
 		up_read(&client->pgdev->rpdev_sem);
 		return -ENOTCONN;
@@ -303,9 +344,10 @@ struct pmic_glink_client *pmic_glink_register_client(struct device *dev,
 	if (!dev || !dev->parent)
 		return ERR_PTR(-ENODEV);
 
-	if (!client_data->id || !client_data->msg_cb || !client_data->name)
+	if (!client_data || !client_data->id || !client_data->msg_cb || !client_data->name)
 		return ERR_PTR(-EINVAL);
 
+	guard(mutex)(&pmic_glink_dev_lock);
 	pgdev = get_pmic_glink_from_dev(dev->parent);
 	if (!pgdev) {
 		pr_err("Failed to get pmic_glink_dev for %s\n",
@@ -332,6 +374,7 @@ struct pmic_glink_client *pmic_glink_register_client(struct device *dev,
 	}
 
 	mutex_init(&client->lock);
+	init_completion(&client->rx_idle);
 	client->id = client_data->id;
 	client->msg_cb = client_data->msg_cb;
 	client->priv = client_data->priv;
@@ -339,17 +382,22 @@ struct pmic_glink_client *pmic_glink_register_client(struct device *dev,
 	client->state_cb = client_data->state_cb;
 
 	mutex_lock(&pgdev->client_lock);
-	rc = idr_alloc(&pgdev->client_idr, client, client->id, client->id + 1,
-			GFP_KERNEL);
+	if (pgdev->clients_down || !atomic_read(&pgdev->state))
+		rc = -EPROBE_DEFER;
+	else
+		rc = idr_alloc(&pgdev->client_idr, client, client->id,
+			       client->id + 1, GFP_KERNEL);
 	if (rc < 0) {
-		pr_err("Error in allocating idr for client %s, rc=%d\n",
-			client->name, rc);
+		if (rc != -EPROBE_DEFER)
+			pr_err("Error in allocating idr for client %s, rc=%d\n",
+			       client->name, rc);
 		mutex_unlock(&pgdev->client_lock);
 		kfree(client->name);
 		kfree(client);
 		return ERR_PTR(rc);
 	}
 
+	client->rx_after_seq = pmic_glink_rx_cutoff(pgdev);
 	if (client->state_cb) {
 		INIT_LIST_HEAD(&client->node);
 		list_add_tail(&client->node, &pgdev->client_dev_list);
@@ -374,18 +422,35 @@ EXPORT_SYMBOL(pmic_glink_register_client);
 int pmic_glink_unregister_client(struct pmic_glink_client *client)
 {
 	struct pmic_glink_client *pos, *tmp;
+	struct pmic_glink_dev *pgdev;
+	bool drain;
 
 	if (!client || !client->pgdev)
 		return -ENODEV;
 
-	mutex_lock(&client->pgdev->client_lock);
-	list_for_each_entry_safe(pos, tmp, &client->pgdev->client_dev_list,
-				node) {
+	pgdev = client->pgdev;
+	mutex_lock(&pgdev->client_lock);
+	if (client->unregistering) {
+		mutex_unlock(&pgdev->client_lock);
+		return -EBUSY;
+	}
+	client->unregistering = true;
+	list_for_each_entry_safe(pos, tmp, &pgdev->client_dev_list, node) {
 		if (pos == client)
 			list_del(&client->node);
 	}
-	idr_remove(&client->pgdev->client_idr, client->id);
-	mutex_unlock(&client->pgdev->client_lock);
+	drain = client->rx_inflight != 0;
+	mutex_unlock(&pgdev->client_lock);
+
+	/* Callers must not unregister themselves from msg_cb/state_cb.
+	 * Do not wait under client_lock: RX completion needs that lock.
+	 */
+	if (drain)
+		wait_for_completion(&client->rx_idle);
+
+	mutex_lock(&pgdev->client_lock);
+	idr_remove(&pgdev->client_idr, client->id);
+	mutex_unlock(&pgdev->client_lock);
 
 	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
 	kfree(client->name);
@@ -404,12 +469,19 @@ static void pmic_glink_rx_callback(struct pmic_glink_dev *pgdev,
 
 	mutex_lock(&pgdev->client_lock);
 	client = idr_find(&pgdev->client_idr, hdr->owner);
-	mutex_unlock(&pgdev->client_lock);
-
-	if (!client || !client->msg_cb) {
-		pr_err("No client present for %u\n", hdr->owner);
+	if (!client || client->unregistering || !client->msg_cb) {
+		mutex_unlock(&pgdev->client_lock);
+		pr_err("No active client present for %u\n", hdr->owner);
 		return;
 	}
+	if (!pmic_glink_rx_is_new(pbuf->rx_seq, client->rx_after_seq)) {
+		mutex_unlock(&pgdev->client_lock);
+		return;
+	}
+	if (!client->rx_inflight)
+		reinit_completion(&client->rx_idle);
+	client->rx_inflight++;
+	mutex_unlock(&pgdev->client_lock);
 
 	if (pgdev->log_enable) {
 		if (pgdev->log_filter == hdr->owner)
@@ -420,6 +492,11 @@ static void pmic_glink_rx_callback(struct pmic_glink_dev *pgdev,
 	}
 
 	client->msg_cb(client->priv, pbuf->buf, pbuf->len);
+
+	mutex_lock(&pgdev->client_lock);
+	if (!--client->rx_inflight)
+		complete(&client->rx_idle);
+	mutex_unlock(&pgdev->client_lock);
 }
 
 static void pmic_glink_rx_work(struct work_struct *work)
@@ -442,14 +519,25 @@ static void pmic_glink_rx_work(struct work_struct *work)
 	spin_unlock_irqrestore(&pdev->rx_lock, flags);
 }
 
+static void pmic_glink_rx_enqueue(struct pmic_glink_dev *pgdev,
+					struct pmic_glink_buf *pbuf)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pgdev->rx_lock, flags);
+	pbuf->rx_seq = ++pgdev->rx_seq;
+	list_add_tail(&pbuf->node, &pgdev->rx_list);
+	spin_unlock_irqrestore(&pgdev->rx_lock, flags);
+}
+
 static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 				int len, void *priv, u32 addr)
 {
-	struct pmic_glink_dev *pdev = dev_get_drvdata(&rpdev->dev);
-	struct pmic_glink_buf *pbuf;
+	struct pmic_glink_dev *pdev;
 	unsigned long flags;
+	struct pmic_glink_buf *pbuf;
 
-	if (len < sizeof(struct pmic_glink_hdr)) {
+	if (!data || len < (int)sizeof(struct pmic_glink_hdr)) {
 		pr_err("Received length %d less than header size: %zu\n", len,
 			sizeof(struct pmic_glink_hdr));
 		return -EINVAL;
@@ -462,26 +550,38 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	pbuf->len = len;
 	memcpy(pbuf->buf, data, len);
 
-	spin_lock_irqsave(&pdev->rx_lock, flags);
-	list_add_tail(&pbuf->node, &pdev->rx_list);
-	spin_unlock_irqrestore(&pdev->rx_lock, flags);
-
-	queue_work(pdev->rx_wq, &pdev->rx_work);
+	spin_lock_irqsave(&pmic_glink_endpoint_lock, flags);
+	pdev = dev_get_drvdata(&rpdev->dev);
+	if (pdev) {
+		pmic_glink_rx_enqueue(pdev, pbuf);
+		queue_work(pdev->rx_wq, &pdev->rx_work);
+	}
+	spin_unlock_irqrestore(&pmic_glink_endpoint_lock, flags);
+	if (!pdev)
+		kfree(pbuf);
 	return 0;
 }
 
 static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
 {
-	struct pmic_glink_dev *pgdev = NULL;
+	struct pmic_glink_dev *pgdev;
+	unsigned long flags;
 
-	pgdev = get_pmic_glink_from_rpdev(rpdev);
-	if (!pgdev) {
-		pr_err("Failed to get pmic_glink_dev for %s\n", rpdev->id.name);
-		return;
-	}
+	/* The managed consumer link keeps the supplier bound through remove. */
+	spin_lock_irqsave(&pmic_glink_endpoint_lock, flags);
+	pgdev = dev_get_drvdata(&rpdev->dev);
+	dev_set_drvdata(&rpdev->dev, NULL);
+	spin_unlock_irqrestore(&pmic_glink_endpoint_lock, flags);
 
 	down_write(&pgdev->rpdev_sem);
 	atomic_set(&pgdev->state, 0);
+	up_write(&pgdev->rpdev_sem);
+
+	/* Keep the channel reserved until work from this binding is finished. */
+	cancel_work_sync(&pgdev->init_work);
+	flush_workqueue(pgdev->rx_wq);
+	pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
+	down_write(&pgdev->rpdev_sem);
 	pgdev->rpdev = NULL;
 	up_write(&pgdev->rpdev_sem);
 	pmic_glink_dbg(pgdev, "%s removed\n", rpdev->id.name);
@@ -489,18 +589,34 @@ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
 
 static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
 {
-	struct pmic_glink_dev *pgdev = NULL;
+	struct pmic_glink_dev *pgdev;
+	struct device_link *link;
+	unsigned long flags;
 
-	pgdev = get_pmic_glink_from_rpdev(rpdev);
-	if (!pgdev) {
-		pr_err("Failed to get pmic_glink_dev for %s\n", rpdev->id.name);
-		return -EPROBE_DEFER;
+	scoped_guard(mutex, &pmic_glink_dev_lock) {
+		pgdev = get_pmic_glink_from_rpdev(rpdev);
+		if (!pgdev)
+			return -EPROBE_DEFER;
+
+		link = device_link_add(&rpdev->dev, pgdev->dev, DL_FLAG_AUTOPROBE_CONSUMER);
+		if (!link)
+			return -EINVAL;
+		if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
+			return -EPROBE_DEFER;
 	}
 
+	guard(mutex)(&pgdev->client_lock);
 	down_write(&pgdev->rpdev_sem);
-	dev_set_drvdata(&rpdev->dev, pgdev);
+	if (pgdev->rpdev) {
+		up_write(&pgdev->rpdev_sem);
+		return -EBUSY;
+	}
+	pgdev->announce_bind = true;
 	pgdev->rpdev = rpdev;
 	atomic_set(&pgdev->state, 1);
+	spin_lock_irqsave(&pmic_glink_endpoint_lock, flags);
+	dev_set_drvdata(&rpdev->dev, pgdev);
+	spin_unlock_irqrestore(&pmic_glink_endpoint_lock, flags);
 	up_write(&pgdev->rpdev_sem);
 	schedule_work(&pgdev->init_work);
 	pmic_glink_dbg(pgdev, "%s probed\n", rpdev->id.name);
@@ -552,12 +668,10 @@ static void pmic_glink_init_work(struct work_struct *work)
 	struct device *dev = pgdev->dev;
 	int rc;
 
-	if (atomic_read(&pgdev->pdr_state) == SERVREG_SERVICE_STATE_DOWN ||
-	    atomic_read(&pgdev->prev_state) == QCOM_SSR_BEFORE_SHUTDOWN) {
-		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_UP);
-		atomic_set(&pgdev->pdr_state, SERVREG_SERVICE_STATE_UP);
-		atomic_set(&pgdev->prev_state, QCOM_SSR_AFTER_POWERUP);
-	}
+	if (!atomic_read(&pgdev->state))
+		return;
+
+	pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_UP);
 
 	if (pgdev->child_probed)
 		return;
@@ -573,18 +687,6 @@ static void pmic_glink_dev_add(struct pmic_glink_dev *pgdev)
 {
 	mutex_lock(&pmic_glink_dev_lock);
 	list_add(&pgdev->dev_list, &pmic_glink_dev_list);
-	mutex_unlock(&pmic_glink_dev_lock);
-}
-
-static void pmic_glink_dev_remove(struct pmic_glink_dev *pgdev)
-{
-	struct pmic_glink_dev *pos, *tmp;
-
-	mutex_lock(&pmic_glink_dev_lock);
-	list_for_each_entry_safe(pos, tmp, &pmic_glink_dev_list, dev_list) {
-		if (pos == pgdev)
-			list_del(&pgdev->dev_list);
-	}
 	mutex_unlock(&pmic_glink_dev_lock);
 }
 
@@ -649,6 +751,7 @@ static int pmic_glink_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
+	pgdev->dev = dev;
 	init_rwsem(&pgdev->rpdev_sem);
 	INIT_WORK(&pgdev->rx_work, pmic_glink_rx_work);
 	INIT_WORK(&pgdev->init_work, pmic_glink_init_work);
@@ -658,8 +761,6 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	spin_lock_init(&pgdev->rx_lock);
 	mutex_init(&pgdev->client_lock);
 	idr_init(&pgdev->client_idr);
-	atomic_set(&pgdev->prev_state, QCOM_SSR_BEFORE_POWERUP);
-	atomic_set(&pgdev->pdr_state, SERVREG_SERVICE_STATE_UNINIT);
 
 	pgdev->ipc_log = ipc_log_context_create(NUM_LOG_PAGES,
 						pgdev->channel_name, 0);
@@ -703,11 +804,10 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	}
 
 	dev_set_drvdata(dev, pgdev);
-	pgdev->dev = dev;
 
-	pmic_glink_dev_add(pgdev);
 	pmic_glink_add_debugfs(pgdev);
 	device_init_wakeup(pgdev->dev, true);
+	pmic_glink_dev_add(pgdev);
 
 	pmic_glink_dbg(pgdev, "%s probed successfully\n", pgdev->channel_name);
 	return 0;
@@ -715,7 +815,8 @@ static int pmic_glink_probe(struct platform_device *pdev)
 error_pdr:
 	pdr_handle_release(pgdev->pdr_handle);
 error_service:
-	qcom_unregister_ssr_notifier(pgdev->subsys_handle, &pgdev->ssr_nb);
+	if (pgdev->subsys_handle)
+		qcom_unregister_ssr_notifier(pgdev->subsys_handle, &pgdev->ssr_nb);
 error_subsys:
 	ipc_log_context_destroy(pgdev->ipc_log);
 	idr_destroy(&pgdev->client_idr);
@@ -727,19 +828,23 @@ static void pmic_glink_remove(struct platform_device *pdev)
 {
 	struct pmic_glink_dev *pgdev = dev_get_drvdata(&pdev->dev);
 
-	ipc_log_context_destroy(pgdev->ipc_log);
-	pdr_handle_release(pgdev->pdr_handle);
-	qcom_unregister_ssr_notifier(pgdev->subsys_handle, &pgdev->ssr_nb);
-	device_init_wakeup(pgdev->dev, false);
-	debugfs_remove_recursive(pgdev->debugfs_dir);
-	flush_workqueue(pgdev->rx_wq);
-	destroy_workqueue(pgdev->rx_wq);
-	idr_destroy(&pgdev->client_idr);
-	of_platform_depopulate(&pdev->dev);
-	pgdev->child_probed = false;
-	pmic_glink_dev_remove(pgdev);
+	/* Stop discovery without holding the registry mutex over child removal. */
+	mutex_lock(&pmic_glink_dev_lock);
+	list_del(&pgdev->dev_list);
+	mutex_unlock(&pmic_glink_dev_lock);
 
-	return;
+	pdr_handle_release(pgdev->pdr_handle);
+	if (pgdev->subsys_handle)
+		qcom_unregister_ssr_notifier(pgdev->subsys_handle, &pgdev->ssr_nb);
+	cancel_work_sync(&pgdev->init_work);
+	flush_workqueue(pgdev->rx_wq);
+
+	of_platform_depopulate(&pdev->dev);
+	idr_destroy(&pgdev->client_idr);
+	destroy_workqueue(pgdev->rx_wq);
+	debugfs_remove_recursive(pgdev->debugfs_dir);
+	device_init_wakeup(pgdev->dev, false);
+	ipc_log_context_destroy(pgdev->ipc_log);
 }
 
 static const struct of_device_id pmic_glink_of_match[] = {
@@ -765,7 +870,11 @@ static int __init pmic_glink_init(void)
 	if (rc < 0)
 		return rc;
 
-	return register_rpmsg_driver(&pmic_glink_rpmsg_driver);
+	rc = register_rpmsg_driver(&pmic_glink_rpmsg_driver);
+	if (rc)
+		platform_driver_unregister(&pmic_glink_driver);
+
+	return rc;
 }
 module_init(pmic_glink_init);
 

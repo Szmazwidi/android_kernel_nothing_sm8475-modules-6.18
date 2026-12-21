@@ -156,9 +156,15 @@ static int pong_usb_gdsc_on(struct pong_usb *usb)
 
 static void pong_usb_gdsc_off_now(struct pong_usb *usb)
 {
+	int ret;
+
 	if (!usb->gdsc_on)
 		return;
-	regulator_disable(usb->gdsc);
+	ret = regulator_disable(usb->gdsc);
+	if (ret) {
+		dev_warn(usb->dev, "USB GDSC disable failed: %d\n", ret);
+		return;
+	}
 	usb->gdsc_on = false;
 }
 

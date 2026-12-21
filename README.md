@@ -8,6 +8,20 @@ nine common-kernel overrides. The kernel source is pinned at
 [c3520594](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/c3520594aa3bd0c0ea1bb37a20e61e204aaf222c).
 A full clean build of the combined public repositories remains unverified.
 
+**USB and PMIC on 6.18.66.** Use the [four driver sources and module
+identities](docs/usb-pmic-61866.json) together. The retained object rebuilds
+match the unsigned originals byte for byte. All four build IDs and 261
+symbol version entries match the modules in build 311. The PMIC files
+extend the [redducc base](https://github.com/redducc/kernel_nothing_pong/tree/db9180ccc252da74c82b876e3cbed2e080dc4f7c).
+The UCSI port retains the Linux Foundation and Linaro credits. The
+peripheral glue uses definitions and sequencing from ACK dwc3-qcom.
+
+The USB role is peripheral. The [telemetry filter](subsystems407/drivers/power/supply/pong417-telemetry.h)
+rejects USB SET (0x33) before dispatch to GLINK, including a request to
+set scenario_fcc. Treat an Android charging log as an attempted limit.
+The controller's effective current and the units of the property still
+need independent confirmation. Keep the existing firmware and policy.
+
 **UFS on 6.18.66.** The [monitor](ufs-reboot39/drivers/ufs/host/ufs-qcom-pong-perf.h)
 uses the Pong V7 change at all four scheduling sites. It reads the window
 once per decision and waits at least one tick. With the default 30 ms

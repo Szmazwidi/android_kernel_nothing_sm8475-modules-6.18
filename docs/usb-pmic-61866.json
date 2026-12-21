@@ -1,0 +1,51 @@
+{
+  "kernel": "c3520594aa3bd0c0ea1bb37a20e61e204aaf222c",
+  "modules": {
+    "dwc3-msm.ko": {
+      "build_id": "e0f38e582c1930b1e60e7e362f6d34a3201b2f15",
+      "depends": "redriver",
+      "imports": 55,
+      "sha256_signed": "fac6d2ad7bb4e50447ad5c54fc88b9cb1103b21e7a15c34f75fea371b5ff397b",
+      "sha256_unsigned": "65b84d1573ba4ee9f5eee96db968f6994b8a9cb67daef51cf665e98c95667c50",
+      "source": "utmi-diag33/drivers/usb/dwc3/pong-usb-peripheral.c",
+      "source_sha256": "1afd19fa531c0ca812c304427c5648ec939eeb2ea68cc070827c2a7c31840408"
+    },
+    "qti_battery_charger.ko": {
+      "build_id": "52cc1ad7081a89d3df179f372d5c2b80315831e2",
+      "depends": "qti_pmic_glink",
+      "imports": 102,
+      "sha256_signed": "a8047ded75fdd183f1d4dd54bb4d2c84e37b238e46e5429fd95c4cd859fb7674",
+      "sha256_unsigned": "614a8f311b0f30c394b8cb29a563a425d273cf0a10462766e9fa6e87c18dadda",
+      "source": "subsystems407/drivers/power/supply/qti_battery_charger.c",
+      "source_sha256": "1a450d8edca8c57792b33706b02d38b3624129f3d3ac4aec89f349923c88c3aa"
+    },
+    "qti_pmic_glink.ko": {
+      "build_id": "ecad48c9816a117e6fe7114ddb428804aa50a335",
+      "depends": "rproc_qcom_common,pdr_interface",
+      "imports": 63,
+      "sha256_signed": "02f84fee9cf0a6f6581de65256a85c0648309ed2617e9c40d32a04f8def9881a",
+      "sha256_unsigned": "21a6b64a223ffb755328cdc59cfe4d00b981b282202bdf344a10a01d81148e02",
+      "source": "subsystems407/drivers/soc/qcom/qti_pmic_glink.c",
+      "source_sha256": "d7e2eb87185cee991a079ec6f5809bb8e49723418d6b1691fc6b5ad26973877f"
+    },
+    "ucsi_glink_qti.ko": {
+      "build_id": "52e6e2c6032a9c8f51c1eea150a0f1b3b7bbcefa",
+      "depends": "qti_pmic_glink",
+      "imports": 41,
+      "sha256_signed": "ece468f52acd33184f82f2391b584e703819fca1bc68f82f89dbc61a3bf5c66f",
+      "sha256_unsigned": "0e3f5c15680653097e78623798f5495b797b1d54d641835e41b877e2207a3eb6",
+      "source": "usbcCLG11/ucsi_glink_qti.c",
+      "source_sha256": "4a7288123048849e077c9aef41b794d5e708256fa3358a1ffbbd10213fbdf130"
+    }
+  },
+  "pmic_base": {
+    "commit": "db9180ccc252da74c82b876e3cbed2e080dc4f7c",
+    "url": "https://github.com/redducc/kernel_nothing_pong"
+  },
+  "release": "6.18.66",
+  "scope": "USB peripheral and telemetry client. Live module IDs match. The signed hashes identify existing artifacts, with unsigned results from a separate object rebuild. No USB host qualification or charge control.",
+  "telemetry_header": {
+    "subsystems407/drivers/power/supply/pong417-telemetry.h": "075e334f8e6217475a8268341268e720ca2cdf36ca5a64b4a62a9cf699b932ba"
+  },
+  "tested": "Pong LineageOS 24.0 build 311"
+}
