@@ -5981,7 +5981,7 @@ static int msm_gsi_probe(struct platform_device *pdev)
 
 	gsi_ctx->ipc_logbuf = ipc_log_context_create(GSI_IPC_LOG_PAGES,
 		"gsi", MINIDUMP_MASK);
-	if (gsi_ctx->ipc_logbuf == NULL)
+	if (IS_ENABLED(CONFIG_IPC_LOGGING) && !gsi_ctx->ipc_logbuf)
 		GSIERR("failed to create IPC log, continue...\n");
 
 	result = of_property_read_u32(pdev->dev.of_node, "qcom,num-msi",

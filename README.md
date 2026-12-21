@@ -24,8 +24,13 @@ llvm-strip). Override their paths with `PAHOLE`, `RESOLVE_BTFIDS`,
 new payload hashes before applying the existing policy and signing steps.
 
 **Mobile data on 6.18.66.** The [IPA and RMNET source list](docs/mobile-61866.json)
-covers the three modules changed for control traffic and suspend. Every
-instruction in their .text sections matches the modules in build 311.
+records the three modules changed for control traffic and suspend.
+Their .text sections at 4a900036 match the modules in build 311.
+The subsequent GSI and RNDIS change avoids false IPC errors when
+CONFIG_IPC_LOGGING is disabled. A build with logging enabled still
+reports a failed allocation. In an arm64 QEMU guest the two messages
+from build 311 disappeared and 210 modules loaded in both runs.
+These new objects still need a boot on Pong.
 Keep the 64-byte IPA header expected by the matching ipacm. The measured
 strides are 120 bytes for ipa_hdr_add and 108 bytes for ipa_ioc_copy_hdr.
 

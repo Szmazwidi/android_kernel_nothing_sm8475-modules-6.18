@@ -1,4 +1,5 @@
 {
+  "base_revision": "4a9000360bb72770b8064ed763e952ac3aee9de1",
   "device": "b3e1351d638cd773f27456c7c43dc8cd06bc8ae6",
   "header_layout": {
     "hdr_bytes": 64,
@@ -6,6 +7,31 @@
     "ipa_ioc_add_hdr": 4,
     "ipa_ioc_copy_hdr": 108,
     "ipacm_build_id": "74ad31f483f797217aee41599dce56cf"
+  },
+  "ipc_log": {
+    "modules": {
+      "gsim.ko": {
+        "build_id": "0b2619fbe4ffcb3c9e98d8411a1582559f3372ab",
+        "exports": 82,
+        "function": "msm_gsi_probe",
+        "kcfi": 3,
+        "sha256": "9056628d1bed1aa5a9005cc43c31d0f377562c70299a225cff09cc7350994123",
+        "source": "mobile1073/dataipa/drivers/platform/msm/gsi/gsi.c",
+        "target": "//devices/pong618/mobile1073/dataipa:waipio_perf_gsim",
+        "version_records": 82
+      },
+      "ipam.ko": {
+        "build_id": "e0798d5db8807d2c69a5a7f10585ef5a9b3be17d",
+        "exports": 293,
+        "function": "rndis_ipa_init_module",
+        "kcfi": 28,
+        "sha256": "62bb5c7c283ac112ae0644fe54c72cb3b819d4dee1776936fe57ecd5e5515277",
+        "source": "mobile1073/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c",
+        "target": "//devices/pong618/mobile1073/dataipa:waipio_perf_ipam",
+        "version_records": 379
+      }
+    },
+    "tests": "Host only. Tested the disabled stub and enabled error paths. Both signed candidate modules loaded under QEMU with signature enforcement. No physical modem tested."
   },
   "kernel": "c3520594aa3bd0c0ea1bb37a20e61e204aaf222c",
   "kleaf_targets": [
@@ -15,7 +41,7 @@
   ],
   "labels": {
     "active_id": "Module distributed on 311, also present in the 314 candidate",
-    "build_id": "Incremental DDK reproduction. Metadata and local symbol names can differ."
+    "build_id": "Incremental DDK reproduction at base_revision before the IPC logging change. Metadata and local symbol names can differ."
   },
   "modules": {
     "ipam.ko": {
