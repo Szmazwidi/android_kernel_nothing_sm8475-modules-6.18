@@ -8,6 +8,21 @@ nine common-kernel overrides. The kernel source is pinned at
 [c3520594](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/c3520594aa3bd0c0ea1bb37a20e61e204aaf222c).
 A full clean build of the combined public repositories remains unverified.
 
+**Split BTF after relinking Linux 6.18.66.** Keep the matching `vmlinux`
+beside the arm64 `Image` for both freeze and final signing. The preparation
+step checks each module with BTF against that type table using `bpftool`.
+A valid module signature and matching symbol versions alone did not catch
+the missing type data for zram, zsmalloc, rfkill and tipc on build 311.
+
+For the Pong in-tree modules, pass `--btf-unstripped DIR` to
+`tools/prepare-modules.py freeze` when reusing objects from an earlier
+link. DIR contains the corresponding unstripped GKI files. Use the same
+kernel tools as Kbuild (pahole 1.31, resolve_btfids, llvm-objcopy and
+llvm-strip). Override their paths with `PAHOLE`, `RESOLVE_BTFIDS`,
+`LLVM_OBJCOPY` and `LLVM_STRIP`. A different layout or any change outside
+`.BTF` requires a module rebuild. Use a fresh output directory. Review the
+new payload hashes before applying the existing policy and signing steps.
+
 **Bluetooth and Wi-Fi on 6.18.66.** Build the [six radio inputs](docs/radio-61866.json)
 together. Pair `btCLS33:btCLS33` with `cnssCLS32:wireless407`. Select
 `btpower.ko` from the first target. The second target also emits a module

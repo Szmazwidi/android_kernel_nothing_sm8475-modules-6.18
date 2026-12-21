@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Freeze exactly the selected 262 modules, then sign with the final kernel key.
+"""Freeze the selected modules, then sign with the final kernel key.
 
 No phone access, image flashing, policy relaxation or private-key publication.
 The final kernel must embed both the signing certificate and every frozen
@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -40,6 +41,89 @@ def sign_payload(body, key, certificate_pem):
     return body+signature+policy.SIG_STRUCT.pack(0, 0, 2, 0, 0, len(signature))+policy.MAGIC
 
 
+def btf_base(folder, image):
+    """Match the type table in vmlinux to the exact uncompressed arm64 Image."""
+    from verify_build import sections
+
+    vmlinux = folder/'vmlinux'
+    if not vmlinux.is_file():
+        raise ValueError('Keep vmlinux alongside Image to check split BTF')
+    table = sections(vmlinux)[1].get('.BTF')
+    if not table or image.count(table) != 1:
+        raise ValueError('vmlinux BTF does not match the selected Image')
+    return sha(table)
+
+
+def refresh_btf(source, original, previous, base, work):
+    """Replay scripts/Makefile.modfinal on matching unstripped GKI objects."""
+    from verify_build import sections
+
+    _, raw = sections(source)
+    if '.debug_info' not in raw or '.BTF.base' in raw or '.BTF_ids' in raw:
+        raise ValueError('Expected unstripped in-tree module with split BTF: '+source.name)
+    objcopy = os.environ.get('LLVM_OBJCOPY', 'llvm-objcopy')
+    strip = os.environ.get('LLVM_STRIP', 'llvm-strip')
+    pahole = os.environ.get('PAHOLE', 'pahole')
+    resolve = os.environ.get('RESOLVE_BTFIDS', 'resolve_btfids')
+    module = work/source.name
+    stripped = work/'stripped.ko'
+    flags = ['-j2', '--btf_features=encode_force,var,float,enum64,decl_tag,type_tag,'
+             'optimized_func,consistent_func,decl_tag_kfuncs', '--btf_features=attributes',
+             '--lang_exclude=rust']
+    subprocess.run([objcopy, '--remove-section=.BTF', source, module], check=True)
+    subprocess.run([pahole, '-J', *flags, '--btf_base', base, module], check=True,
+                   env={**os.environ, 'LLVM_OBJCOPY': objcopy})
+    subprocess.run([resolve, '-b', base, module], check=True)
+    subprocess.run([strip, '--strip-debug', '-o', stripped, module], check=True)
+    candidate, tables = sections(stripped)
+    current = tables.get('.BTF')
+    # Reject mismatched DWARF inputs and changes to code, relocations or layout.
+    if (not previous or not current or len(previous) != len(current)
+            or original.count(previous) != 1
+            or original.replace(previous, current, 1) != candidate):
+        raise ValueError('Rebuild from matching sources. Data outside .BTF changed: '+source.name)
+    return candidate
+
+
+def freeze_btf(kernel, image, sources, bodies=None, unstripped=None):
+    from verify_build import sections
+
+    modules = {}
+    for name, path in sources.items():
+        tables = sections(path)[1]
+        if '.BTF' in tables:
+            modules[name] = tables['.BTF']
+    if not modules:
+        if unstripped:
+            raise ValueError('No split BTF in the selected modules')
+        return None
+
+    base = kernel/'vmlinux'
+    digest = btf_base(kernel, image)
+    for name, previous in sorted(modules.items()):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            module = sources[name]
+            if unstripped and module.parent == kernel:
+                bodies[name] = refresh_btf(unstripped/name, bodies[name], previous, base, folder)
+                module = folder/'checked.ko'
+                module.write_bytes(bodies[name])
+            result = subprocess.run(['bpftool', '-B', base, 'btf', 'dump', 'file', module,
+                                     'format', 'raw'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if result.returncode or not result.stdout:
+                error = result.stderr.decode(errors='replace').strip()
+                raise ValueError('Split BTF does not match vmlinux for '+name+': '+error)
+    return dict(base_sha256=digest, modules=sorted(modules))
+
+
+def check_final_btf(final, image, manifest, frozen, release):
+    binding = manifest.get('split_btf')
+    if binding or release.startswith('6.18.66-'):
+        sources = {n: frozen/'modules'/n for n in manifest['modules']}
+        if freeze_btf(final, image, sources) != binding:
+            raise ValueError('BTF changed after freeze. Use the final kernel to freeze again.')
+
+
 def freeze(args):
     reference = json.loads(args.reference.read_text())
     with tempfile.TemporaryDirectory() as temp:
@@ -58,9 +142,17 @@ def freeze(args):
             raise ValueError('Invalid module: '+name)
         rows[name] = dict(payload_sha256=sha(body), payload_bytes=len(body), source_sha256=sha(raw))
         bodies[name] = body
+    binding = None
+    if args.btf_unstripped or check['kernel_release'].startswith('6.18.66-'):
+        binding = freeze_btf(args.kernel, (args.kernel/'Image').read_bytes(), sources,
+                             bodies, args.btf_unstripped)
+        for name, body in bodies.items():
+            rows[name].update(payload_sha256=sha(body), payload_bytes=len(body))
     manifest = args.output/'manifest.json'
     if manifest.exists():
         old = json.loads(manifest.read_text())
+        if old.get('split_btf') != binding:
+            raise ValueError('BTF base or module set changed. Choose a new output directory.')
         if old['modules'] != rows or any(sha((args.output/'modules'/n).read_bytes()) != r['payload_sha256']
                                          for n, r in rows.items()):
             raise ValueError('Frozen output differs; choose a new --output, do not overwrite a signed set')
@@ -75,7 +167,7 @@ def freeze(args):
                                          str(args.output/'modules')])
     (args.output/'pong251-module-policy.h').write_bytes(generated)
     (args.output/'build-report.json').write_text(json.dumps(check, indent=2)+'\n')
-    manifest.write_text(json.dumps(dict(schema='pong-frozen-modules-v1', modules=rows,
+    manifest.write_text(json.dumps(dict(schema='pong-frozen-modules-v1', modules=rows, split_btf=binding,
                                        policy_sha256=sha(generated), kernel_firstpass_sha256=check['kernel_sha256']),
                                    indent=2)+'\n')
     print('Frozen', len(rows), 'selected modules:', args.output)
@@ -115,7 +207,9 @@ def sign(args):
         subprocess.run([sys.executable, str(HERE/'verify_build.py'), '--kernel', str(kernel),
                         '--modules', str(vendor), '--reference', str(temp/'reference.json'),
                         '--report', str(temp/'ABI.json')], check=True)
+        final_release = json.loads((temp/'ABI.json').read_text())['kernel_release']
     image = args.image.read_bytes()
+    check_final_btf(final, image, manifest, args.frozen, final_release)
     cert = args.cert.read_bytes()
     inform = 'PEM' if cert.startswith(b'-----BEGIN') else 'DER'
     der = subprocess.check_output(['openssl', 'x509', '-inform', inform, '-in', str(args.cert), '-outform', 'DER'])
@@ -172,6 +266,8 @@ def main():
     f = sub.add_parser('freeze')
     for name in ['kernel', 'modules', 'reference', 'output']:
         f.add_argument('--'+name, type=Path, required=True)
+    f.add_argument('--btf-unstripped', type=Path, metavar='DIR',
+                   help='Refresh split BTF before freeze using matching unstripped GKI modules')
     s = sub.add_parser('sign')
     for name in ['frozen', 'image', 'key', 'cert', 'output']:
         s.add_argument('--'+name, type=Path, required=True)
