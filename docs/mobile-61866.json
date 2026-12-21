@@ -1,0 +1,127 @@
+{
+  "device": "b3e1351d638cd773f27456c7c43dc8cd06bc8ae6",
+  "header_layout": {
+    "hdr_bytes": 64,
+    "ipa_hdr_add": 120,
+    "ipa_ioc_add_hdr": 4,
+    "ipa_ioc_copy_hdr": 108,
+    "ipacm_build_id": "74ad31f483f797217aee41599dce56cf"
+  },
+  "kernel": "c3520594aa3bd0c0ea1bb37a20e61e204aaf222c",
+  "kleaf_targets": [
+    "//devices/pong618/mobile1073/dataipa:waipio_perf_ipam",
+    "//devices/pong618/mobile1073/datarmnet:waipio_perf_rmnet_ctl",
+    "//devices/pong618/mobile1073/datarmnet:waipio_perf_rmnet_core"
+  ],
+  "labels": {
+    "active_id": "Module distributed on 311, also present in the 314 candidate",
+    "build_id": "Incremental DDK reproduction. Metadata and local symbol names can differ."
+  },
+  "modules": {
+    "ipam.ko": {
+      "active_id": "56949caa9d34f2ba9b778c4c11fc4016c73232bb",
+      "build_id": "0cdcecea0ec844c8f6b023eed85ea26ee764d717",
+      "different_sections": [
+        ".llvm_addrsig",
+        ".note.gnu.build-id",
+        ".rela.codetag.alloc_tags",
+        ".rela.text",
+        ".rodata",
+        ".strtab",
+        ".symtab"
+      ],
+      "exports": 293,
+      "kcfi": 28,
+      "needed": [
+        "gsim",
+        "mdt_loader",
+        "qcom_iommu_util",
+        "qcom_scm",
+        "qmi_helpers",
+        "rmnet_mem",
+        "smem"
+      ],
+      "relocation_total": 68533,
+      "rodata_differing": 223,
+      "text": "882cb539314b26e056bb951bd0865b1d2f31926270a63b7588ab5a7525e6debb",
+      "text_bytes": 867828,
+      "versions": 379
+    },
+    "rmnet_core.ko": {
+      "active_id": "d7e6cc068c6fad417f5f0afbe5b5da7631a4ff9f",
+      "build_id": "ec6f580737561aa99c86a80c4bcc39aebb8eb1f2",
+      "different_sections": [
+        ".llvm_addrsig",
+        ".note.gnu.build-id",
+        ".strtab",
+        ".symtab"
+      ],
+      "exports": 139,
+      "kcfi": 10,
+      "needed": [
+        "ipam",
+        "qmi_helpers",
+        "rmnet_ctl",
+        "rmnet_mem"
+      ],
+      "relocation_total": 5477,
+      "rodata_differing": 0,
+      "text": "336ea052dea723c1d18d915f124f84419f0fc208093d32315421054b64627c40",
+      "text_bytes": 107728,
+      "versions": 157
+    },
+    "rmnet_ctl.ko": {
+      "active_id": "327944039f3acfc929e923c50c78e14d2b1ba466",
+      "build_id": "3daa14572b353a0d81f19ec033ed6cc7220ebf31",
+      "different_sections": [
+        ".note.gnu.build-id"
+      ],
+      "exports": 6,
+      "kcfi": 0,
+      "needed": [
+        "ipam"
+      ],
+      "relocation_total": 184,
+      "rodata_differing": 0,
+      "text": "536af80d994ba9d621ea6a55643a5efb8523b0404b323aec139232361ebace8b",
+      "text_bytes": 1580,
+      "versions": 24
+    }
+  },
+  "provenance": {
+    "ipa_header": {
+      "author": "redducc",
+      "commit": "1c65de1e60c8e4f21f61b07d9947dfcf251f6c2a",
+      "scope": "Existing 64-byte limit retained. No reimport.",
+      "sha256": "1bca4bff9be6519dbcd30895e7190e8d2e5567ea4e8f8f2342b9fb1f5e5ef518",
+      "source": "mobile1073/dataipa/drivers/platform/msm/include/uapi/linux/msm_ipa.h"
+    },
+    "pong": "Powersave error handling, CTL and low-latency PM changes, orphan packet release, suspend sample handling and DDK integration.",
+    "powersave": {
+      "author": "genie1997",
+      "commit": "66b042de7d5456c4d04823d2013b11a1b120a26d",
+      "license": "GPL-2.0-only",
+      "scope": "Adapt the change to the per-port notifier used by Pong. Preserve the headers, DFC events and structure layout.",
+      "url": "https://github.com/suvojeet-sengupta/redwood-6.12-kernel/commit/66b042de7d5456c4d04823d2013b11a1b120a26d"
+    }
+  },
+  "sources": {
+    "mobile1073/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c": "7fbbfd034797f536291e646fdfb40e5b75fa39dcb496b155e9b9bdac1a3c0eb2",
+    "mobile1073/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c": "9bded83256193c755e14e97bac5c72e80c2cea881b527a6a59df09908b6e1fee",
+    "mobile1073/datarmnet/core/qmi_rmnet.c": "2417915ac508eaac5d00e708aa136d4756e2ce6afa0796150f572f96a9a13a2e",
+    "mobile1073/datarmnet/core/rmnet_config.c": "0b84853a05ff00a5ea4075f175b14bbf7cbf55f3beed79efb5114b8bab8561b7",
+    "mobile1073/datarmnet/core/rmnet_ctl_client.c": "5271576a74b5b66d15ee67c81431e13652f3cf3bdfa7492322de8e818476096b",
+    "mobile1073/datarmnet/core/rmnet_ps_idle.c": "5fdc28178c7cf7517a6cef409810e7263aa8a78c669fc339d76ff53aec09f95a",
+    "mobile1073/datarmnet/core/rmnet_ps_idle.h": "8be16e55ce5d8d22b514835d6a99eb40da3ee7ff8939c1db0b7072527cf4edef",
+    "mobile1073/datarmnet/define_modules.bzl": "452a9402aa33c12f75efbb9ba34b79c2f9e9c6d351389f7b3ccf833a0be0d90e"
+  },
+  "verification": {
+    "exports": 438,
+    "ipam": "Reordered constant strings. Every moved reference resolves to the same bytes.",
+    "kcfi": 38,
+    "limits": "The reproduced modules have different Build IDs. Only the original signed modules were tested on the phone. RMNET_WLAN is outside this set.",
+    "relocations": 74194,
+    "text_bytes": 977136,
+    "version_records": 560
+  }
+}

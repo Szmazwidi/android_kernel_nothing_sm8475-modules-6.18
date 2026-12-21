@@ -28,6 +28,7 @@
 #include "rmnet_genl.h"
 #include "rmnet_qmi.h"
 #include "qmi_rmnet.h"
+#include "rmnet_ps_idle.h"
 #define CONFIG_QTI_QMI_RMNET 1
 #define CONFIG_QTI_QMI_DFC  1
 #define CONFIG_QTI_QMI_POWER_COLLAPSE 1
@@ -874,6 +875,7 @@ static int __init rmnet_init(void)
 	}
 
 	rmnet_core_genl_init();
+	rmnet_ps_hint_init();
 
 	try_module_get(THIS_MODULE);
 	return rc;
@@ -881,6 +883,7 @@ static int __init rmnet_init(void)
 
 static void __exit rmnet_exit(void)
 {
+	rmnet_ps_hint_exit();
 	unregister_netdevice_notifier(&rmnet_dev_notifier);
 	rtnl_link_unregister(&rmnet_link_ops);
 	rmnet_ll_exit();

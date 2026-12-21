@@ -82,6 +82,7 @@ struct rmnet_ll_ipa3_context {
 	u32 free_credit_thrshld;
 	struct sk_buff_head tx_queue;
 	u32 rmnet_ll_pm_hdl;
+	u64 pm_generation; /* protected by tx_lock */
 	struct rmnet_ll_ipa3_debugfs dbgfs;
 	struct mutex lock;
 	struct workqueue_struct *wq;
@@ -285,6 +286,8 @@ int ipa_register_rmnet_ll_cb(
 	void *user_data3, void *rx_data),
 	void *user_data3)
 {
+	int ret;
+
 	/* check ipa3_ctx existed or not */
 	if (!ipa3_ctx) {
 		IPADBG("rmnet_ll_ctx haven't initialized\n");
@@ -308,6 +311,12 @@ int ipa_register_rmnet_ll_cb(
 		mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
 		return -EEXIST;
 	}
+	/* Do not publish callbacks or START without a valid PM vote handle. */
+	ret = ipa3_rmnet_ll_register_pm_client();
+	if (ret) {
+		mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
+		return ret;
+	}
 	rmnet_ll_ipa3_ctx->cb_info.ready_cb = ipa_rmnet_ll_ready_cb;
 	rmnet_ll_ipa3_ctx->cb_info.ready_cb_user_data = user_data1;
 	rmnet_ll_ipa3_ctx->cb_info.stop_cb = ipa_rmnet_ll_stop_cb;
@@ -320,7 +329,6 @@ int ipa_register_rmnet_ll_cb(
 		(*ipa_rmnet_ll_ready_cb)(user_data1);
 		rmnet_ll_ipa3_ctx->state = IPA_RMNET_LL_START;
 	}
-	ipa3_rmnet_ll_register_pm_client();
 	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
 	IPADBG("rmnet_ll registered successfually\n");
 	return 0;
@@ -329,6 +337,8 @@ EXPORT_SYMBOL(ipa_register_rmnet_ll_cb);
 
 int ipa_unregister_rmnet_ll_cb(void)
 {
+	unsigned long flags;
+
 	/* check ipa3_ctx existed or not */
 	if (!ipa3_ctx) {
 		IPADBG("IPA driver haven't initialized\n");
@@ -358,11 +368,15 @@ int ipa_unregister_rmnet_ll_cb(void)
 	rmnet_ll_ipa3_ctx->cb_info.stop_cb_user_data = NULL;
 	rmnet_ll_ipa3_ctx->cb_info.rx_notify_cb = NULL;
 	rmnet_ll_ipa3_ctx->cb_info.rx_notify_cb_user_data = NULL;
+	/* Reject a late TX error from an earlier registration, even on handle reuse. */
+	spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
+	rmnet_ll_ipa3_ctx->pm_generation++;
 	if (rmnet_ll_ipa3_ctx->state == IPA_RMNET_LL_REGD)
 		rmnet_ll_ipa3_ctx->state = IPA_RMNET_LL_NOT_REG;
 	else
 		rmnet_ll_ipa3_ctx->state = IPA_RMNET_LL_PIPE_READY;
 
+	spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock, flags);
 	ipa3_rmnet_ll_deregister_pm_client();
 	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
 
@@ -633,6 +647,7 @@ int ipa3_teardown_apps_low_lat_data_pipes(void)
 
 int ipa_rmnet_ll_xmit(struct sk_buff *skb)
 {
+	u64 pm_generation;
 	int ret;
 	int len, free_desc = 0;
 	unsigned long flags;
@@ -691,6 +706,7 @@ int ipa_rmnet_ll_xmit(struct sk_buff *skb)
 		IPAERR("User %s sent data in suspend mode.\n", current->comm);
 
 	/* rmnet_ll is calling from atomic context */
+	pm_generation = rmnet_ll_ipa3_ctx->pm_generation;
 	ret = ipa_pm_activate(rmnet_ll_ipa3_ctx->rmnet_ll_pm_hdl);
 	if (ret == -EINPROGRESS) {
 		skb_queue_tail(&rmnet_ll_ipa3_ctx->tx_queue, skb);
@@ -733,6 +749,10 @@ int ipa_rmnet_ll_xmit(struct sk_buff *skb)
 			rmnet_ll_ipa3_ctx->stats.tx_pkt_dropped++;
 			rmnet_ll_ipa3_ctx->stats.tx_byte_dropped +=
 				skb->len;
+			/* No completion follows a rejected packet. Keep other votes. */
+			if (pm_generation == rmnet_ll_ipa3_ctx->pm_generation &&
+			    !atomic_read(&rmnet_ll_ipa3_ctx->stats.outstanding_pkts))
+				ipa_pm_deferred_deactivate(rmnet_ll_ipa3_ctx->rmnet_ll_pm_hdl);
 			spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock,
 				flags);
 			kfree_skb(skb);

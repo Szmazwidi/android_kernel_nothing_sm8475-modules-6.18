@@ -23,6 +23,18 @@ llvm-strip). Override their paths with `PAHOLE`, `RESOLVE_BTFIDS`,
 `.BTF` requires a module rebuild. Use a fresh output directory. Review the
 new payload hashes before applying the existing policy and signing steps.
 
+**Mobile data on 6.18.66.** The [IPA and RMNET source list](docs/mobile-61866.json)
+covers the three modules changed for control traffic and suspend. Every
+instruction in their .text sections matches the modules in build 311.
+Keep the 64-byte IPA header expected by the matching ipacm. The measured
+strides are 120 bytes for ipa_hdr_add and 108 bytes for ipa_ioc_copy_hdr.
+
+The per-port powersave change adapts
+[genie1997's patch](https://github.com/suvojeet-sengupta/redwood-6.12-kernel/commit/66b042de7d5456c4d04823d2013b11a1b120a26d).
+The port retains the 5.10 IPA header limit from redducc. Control queue
+lifetime and idle sampling changes are local to Pong. A natural modem
+restart and a full off-cable battery comparison remain unverified.
+
 **Bluetooth and Wi-Fi on 6.18.66.** Build the [six radio inputs](docs/radio-61866.json)
 together. Pair `btCLS33:btCLS33` with `cnssCLS32:wireless407`. Select
 `btpower.ko` from the first target. The second target also emits a module
