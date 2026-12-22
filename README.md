@@ -134,6 +134,46 @@ provided a reference for ordering. Build 311 booted and logged completion
 of the PPS update. The owner observed a brief full-screen flash. This
 remains open.
 
+**Optional first-frame trial.** The driver in builds 314 and 326 waits
+for the encoder's TX completion before applying the inherited default
+brightness on NT37705. The normal update still runs on timeout. This
+trial has host coverage only. In a separate modules checkout apply
+[the change](docs/patches/nt37705-first-tx.patch) once. Run these
+commands at the root of that checkout.
+
+```sh
+python3 tools/check-display.py android --source .
+git apply --check docs/patches/nt37705-first-tx.patch
+git apply docs/patches/nt37705-first-tx.patch
+python3 tools/check-display.py first-tx --source .
+```
+
+Reverse the patch with `git apply -R docs/patches/nt37705-first-tx.patch`
+before building the 311 profile again. Build the display target
+`//devices/pong618/input381:display` in the matching Kleaf workspace.
+Use separate output trees for these profiles.
+
+The [reference manifest](docs/display-61866.json) covers the selected
+display sources, the complete stripped and unstripped DDK objects and
+their export table. The following comparisons use paths supplied by the
+caller. Use the checker from this checkout for the older recovery tree.
+
+```sh
+python3 tools/check-display.py recovery --source "$MODULES_178"
+python3 tools/check-display.py android --built "$DISPLAY_310"
+python3 tools/check-display.py first-tx --built "$DISPLAY_313"
+python3 tools/check-display.py recovery --built "$DISPLAY_178"
+python3 tools/check-display.py android --target-files "$TARGET_FILES_311"
+python3 tools/check-display.py first-tx --target-files "$TARGET_FILES_326"
+```
+
+The product check expects extracted target files with the exact signed
+lab modules. Locally signed copies will differ. Use `--built` for pre-signing
+comparisons. The checks cover source and artifact identity only. Confirm
+panel behavior on hardware, including the first boot animation and the
+first sleep and wake cycle. A successful wait return alone cannot establish
+that an interrupt arrived.
+
 Android builds 285 and 290 booted with the revised WR_PTR, RDPTR and
 fingerprint dim-layer paths. Neither showed the previous RSC timeout in
 the captured logs. Build 290 needed a second panel status read. The

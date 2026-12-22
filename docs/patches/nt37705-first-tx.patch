@@ -1,0 +1,133 @@
+Subject: [PATCH] drm/sde: order the inherited NT37705 brightness after first frame TX
+
+Pong 311 requested 0x51 06 66 during the first kickoff. WR_PTR returned
+1581 us later with a frame still pending. The owner observed a brief
+full-panel flash. The first request comes from bridge enable and does
+not need to run against partially transferred GRAM.
+
+Use the existing encoder TX completion path for the first unmodified
+default of the inherited Pong command-mode panel. Leave real brightness
+requests, blanking, POMS, trusted sessions, HBM, thermal limits and
+normal screen-on out of the new wait. Keep the existing update path on
+timeout and report the failure. No new timers or global DT flag.
+
+References for ordering only, no code copied:
+sun, alioth, https://github.com/suncshine/alioth-ubuntu/commit/04e2b0989a90d90e973b6b9969588ef76de54c13
+Akash Gajjar, POMS, https://github.com/Asteroids-shower/android_kernel_nothing_sm7635-modules/commit/4501648c682ec4aec07dd4c4b9eb2d14fa8195ca
+Pong U2.6 import by chandu078: 53a848ee0a1b995dc47158223d14e8065db72f9d
+Base: a199c04bf8c93020cbd74381d59c3d66219f4c14 plus B04-nt37705-handoff-310
+Co-authored-by: Szmazwidi <41992304+Szmazwidi@users.noreply.github.com>
+
+diff --git a/input381/display/msm/sde/sde_connector.c b/input381/display/msm/sde/sde_connector.c
+--- a/input381/display/msm/sde/sde_connector.c
++++ b/input381/display/msm/sde/sde_connector.c
+@@ -1287,37 +1287,76 @@
+ }
+
+-void sde_connector_helper_bridge_enable(struct drm_connector *connector)
+-{
+-	struct sde_connector *c_conn = NULL;
+-	struct dsi_display *display;
+-	struct sde_kms *sde_kms;
+-
+-	sde_kms = sde_connector_get_kms(connector);
+-	if (!sde_kms) {
+-		SDE_ERROR("invalid kms\n");
+-		return;
+-	}
+-
+-	c_conn = to_sde_connector(connector);
+-	display = (struct dsi_display *) c_conn->display;
+-
+-	/*
+-	 * Special handling for some panels which need atleast
+-	 * one frame to be transferred to GRAM before enabling backlight.
+-	 * So delay backlight update to these panels until the
+-	 * first frame commit is received from the HW.
+-	 */
+-	if (display->panel->bl_config.bl_update ==
+-				BL_UPDATE_DELAY_UNTIL_FIRST_FRAME)
+-		sde_encoder_wait_for_event(c_conn->encoder,
+-				MSM_ENC_TX_COMPLETE);
+-	c_conn->allow_bl_update = true;
+-
+-	if (!sde_in_trusted_vm(sde_kms) && c_conn->bl_device && !display->poms_pending) {
+-		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;
+-		c_conn->bl_device->props.state &= ~BL_CORE_FBBLANK;
+-		backlight_update_status(c_conn->bl_device);
+-	}
+-}
++/*
++ * The inherited command-mode panel is already lit. Only order the bridge's
++ * synthetic initial brightness. A real request can arrive while we wait,
++ * so let the normal callback re-read the level and apply all clamps.
++ */
++static bool sde_nt_splash_default_bl(struct sde_connector *conn,
++		struct dsi_display *display)
++{
++	struct dsi_panel *panel = display->panel;
++	struct backlight_device *bd = conn->bl_device;
++	struct dsi_backlight_config *bl = &panel->bl_config;
++
++	if (!bd || !conn->encoder || display->poms_pending ||
++	    !sde_encoder_in_cont_splash(conn->encoder) ||
++	    !nt_is_panel_detected(panel) ||
++	    display->config.panel_mode != DSI_OP_CMD_MODE ||
++	    bl->type != DSI_BACKLIGHT_DCS || bl->bl_update != BL_UPDATE_NONE ||
++	    panel->power_mode != SDE_MODE_DPMS_ON || !dsi_panel_initialized(panel))
++		return false;
++
++	return !READ_ONCE(conn->allow_bl_update) && !READ_ONCE(conn->panel_dead) &&
++		!READ_ONCE(bd->props.state) &&
++		READ_ONCE(bd->props.power) == FB_BLANK_UNBLANK &&
++		bl->brightness_default_level &&
++		READ_ONCE(bd->props.brightness) == bl->brightness_default_level &&
++		READ_ONCE(conn->thermal_max_brightness) >= bl->brightness_default_level &&
++		!READ_ONCE(conn->unset_bl_level) && !READ_ONCE(bl->brightness) &&
++		!READ_ONCE(finger_hbm_flag) && !READ_ONCE(panel_hbm_flag);
++}
++
++void sde_connector_helper_bridge_enable(struct drm_connector *connector)
++{
++	struct sde_connector *c_conn = NULL;
++	struct dsi_display *display;
++	struct sde_kms *sde_kms;
++
++	sde_kms = sde_connector_get_kms(connector);
++	if (!sde_kms) {
++		SDE_ERROR("invalid kms\n");
++		return;
++	}
++
++	c_conn = to_sde_connector(connector);
++	display = (struct dsi_display *) c_conn->display;
++
++	/*
++	 * Special handling for some panels which need atleast
++	 * one frame to be transferred to GRAM before enabling backlight.
++	 * So delay backlight update to these panels until the
++	 * first frame commit is received from the HW.
++	 */
++	if (display->panel->bl_config.bl_update ==
++				BL_UPDATE_DELAY_UNTIL_FIRST_FRAME) {
++		sde_encoder_wait_for_event(c_conn->encoder,
++				MSM_ENC_TX_COMPLETE);
++	} else if (!sde_in_trusted_vm(sde_kms) &&
++			sde_nt_splash_default_bl(c_conn, display)) {
++		int rc = sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_TX_COMPLETE);
++
++		if (rc)
++			SDE_ERROR("NT37705 splash first TX wait failed rc=%d\n", rc);
++		else
++			SDE_INFO("NT37705 splash first TX wait done\n");
++	}
++	c_conn->allow_bl_update = true;
++
++	if (!sde_in_trusted_vm(sde_kms) && c_conn->bl_device && !display->poms_pending) {
++		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;
++		c_conn->bl_device->props.state &= ~BL_CORE_FBBLANK;
++		backlight_update_status(c_conn->bl_device);
++	}
++}
+
+ int sde_connector_clk_ctrl(struct drm_connector *connector, bool enable)
