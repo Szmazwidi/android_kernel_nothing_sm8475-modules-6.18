@@ -120,6 +120,20 @@ module load lists in the companion device tree. Do not mix module signing
 keys. See the [device tree build](tools/images/pong618/dt/README.md)
 for the two inputs used on the current lab build.
 
+The Android target now includes the NT37705 handoff used in build 311.
+When inheriting the active 1080 × 2412 command-mode panel at 120 Hz,
+the driver programs the command stream and sends its current DSC PPS
+once, with synchronous completion. It does not replay the panel power-on
+sequence. Keep the two 6.18 Android copies together and the separate
+[recovery input](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/tree/d59707796d6d73906b74aeeef8ea75fc7a949e0e)
+at the root of the early module directory.
+
+The implementation is local to Pong. [baizhi958216's DMS handoff for
+Motorola SM8550](https://github.com/moto-sm8550-Evo/kernel_motorola_sm8550-modules/commit/4d03e715cc3e2733cac692dfd414a0fa0c74bacc)
+provided a reference for ordering. Build 311 booted and logged completion
+of the PPS update. The owner observed a brief full-screen flash. This
+remains open.
+
 Android builds 285 and 290 booted with the revised WR_PTR, RDPTR and
 fingerprint dim-layer paths. Neither showed the previous RSC timeout in
 the captured logs. Build 290 needed a second panel status read. The

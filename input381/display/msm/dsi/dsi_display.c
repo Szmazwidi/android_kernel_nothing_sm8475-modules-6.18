@@ -12,6 +12,7 @@
 #include <linux/ktime.h>
 #include <linux/moduleparam.h>
 #include <linux/printk.h>
+#include <video/mipi_display.h>
 
 #include "msm_drv.h"
 #include "sde_connector.h"
@@ -25,6 +26,7 @@
 #include "dsi_clk.h"
 #include "dsi_pwr.h"
 #include "sde_dbg.h"
+#include "sde_dsc_helper.h"
 #include "dsi_parser.h"
 
 #include <linux/proc_fs.h>
@@ -9400,6 +9402,73 @@ static void dsi_display_panel_id_notification(struct dsi_display *display)
 	}
 }
 
+/*
+ * Boot firmware leaves NT37705 scanning out the splash. The first 120 Hz
+ * commit can match the inherited mode, so neither a DMS nor a cold enable
+ * is guaranteed to program the command stream and the matching DSC PPS.
+ * Refresh those two ends once, while prepare() still owns the link clocks.
+ * Do not reset a lit panel or replay the vendor power-on sequence.
+ */
+static int dsi_display_nt_splash_dsc(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	struct dsi_display_mode *mode = panel->cur_mode;
+	struct dsi_ctrl *ctrl = display->ctrl[0].ctrl;
+	struct msm_display_dsc_info *dsc;
+	struct dsi_cmd_desc pps = { };
+	char *buf = panel->dce_pps_cmd + DSI_CMD_PPS_HDR_SIZE;
+	int rc;
+
+	lockdep_assert_held(&display->display_lock);
+	lockdep_assert_held(&panel->panel_lock);
+
+	if (!mode->priv_info || !mode->priv_info->dsc_enabled ||
+	    mode->priv_info->vdc_enabled || mode->timing.h_active != 1080 ||
+	    mode->timing.v_active != 2412 || mode->timing.refresh_rate != 120 ||
+	    (mode->dsi_mode_flags & (DSI_MODE_FLAG_DMS_FPS |
+				     DSI_MODE_FLAG_POMS_TO_CMD | DSI_MODE_FLAG_POMS_TO_VID)))
+		return -EOPNOTSUPP;
+
+	dsc = &mode->priv_info->dsc;
+	if (dsc->config.pic_width != mode->timing.h_active ||
+	    dsc->config.pic_height != mode->timing.v_active ||
+	    dsc->config.slice_width != 540 || dsc->config.slice_height != 12 ||
+	    dsc->slice_per_pkt != 2 || dsc->config.bits_per_component != 10 ||
+	    dsc->config.bits_per_pixel != (8 << 4) || dsc->pps_delay_ms > U8_MAX ||
+	    ctrl->host_config.panel_mode != DSI_OP_CMD_MODE ||
+	    !ctrl->host_config.video_timing.dsc_enabled ||
+	    ctrl->host_config.video_timing.dsc != dsc ||
+	    !ctrl->hw.ops.host_setup || !ctrl->hw.ops.cmd_engine_setup ||
+	    !ctrl->hw.ops.setup_cmd_stream)
+		return -EINVAL;
+
+	if (!display->hw_ownership || ctrl->secure_mode || phy_pll_bypass(display) ||
+	    atomic_read(&panel->esd_recovery_pending) || READ_ONCE(ctrl->post_tx_queued) ||
+	    READ_ONCE(ctrl->cmd_len))
+		return -EBUSY;
+
+	/* Same packet as dsi_panel_update_pps(), with synchronous completion. */
+	pps.msg.type = MIPI_DSI_PICTURE_PARAMETER_SET;
+	pps.msg.flags = MIPI_DSI_MSG_USE_LPM;
+	pps.msg.tx_buf = buf;
+	pps.msg.tx_len = DSI_CMD_PPS_SIZE - DSI_CMD_PPS_HDR_SIZE;
+	pps.last_command = true;
+	pps.post_wait_ms = dsc->pps_delay_ms;
+	rc = sde_dsc_create_pps_buf_cmd(dsc, buf, 0, pps.msg.tx_len);
+	if (rc)
+		return rc;
+
+	rc = dsi_display_ctrl_update(display);
+	if (rc)
+		return rc;
+
+	rc = dsi_host_transfer_sub_internal(&display->host, &pps, true);
+	if (!rc && pps.post_wait_ms)
+		usleep_range(pps.post_wait_ms * 1000, pps.post_wait_ms * 1000 + 10);
+
+	return rc;
+}
+
 int dsi_display_enable(struct dsi_display *display)
 {
 	int rc = 0;
@@ -9427,18 +9496,41 @@ int dsi_display_enable(struct dsi_display *display)
 	 * resource/trusted vm and hence we return early
 	 */
 	if (is_skip_op_required(display)) {
-
-		dsi_display_config_ctrl_for_cont_splash(display);
+		bool nt_splash = display->is_cont_splash_enabled &&
+			!display->trusted_vm_env && !display->poms_pending &&
+			display->config.panel_mode == DSI_OP_CMD_MODE &&
+			display->ctrl_count == 1 && nt_is_panel_detected(display->panel);
+		int engine_rc = dsi_display_config_ctrl_for_cont_splash(display);
 
 		rc = dsi_display_splash_res_cleanup(display);
+		if (nt_splash && engine_rc)
+			return engine_rc;
 		if (rc) {
+			if (nt_splash)
+				dsi_display_cmd_engine_disable(display);
 			DSI_ERR("Continuous splash res cleanup failed, rc=%d\n",
 				rc);
 			return -EINVAL;
 		}
 
 		display->panel->panel_initialized = true;
-		DSI_DEBUG("cont splash enabled, display enable not required\n");
+		if (nt_splash) {
+			mutex_lock(&display->display_lock);
+			dsi_panel_acquire_panel_lock(display->panel);
+			rc = dsi_display_nt_splash_dsc(display);
+			dsi_panel_release_panel_lock(display->panel);
+			if (rc)
+				DSI_ERR("NT37705 splash DSC refresh failed rc=%d\n", rc);
+			else
+				DSI_INFO("NT37705 splash DSC host and PPS done flags=0x%x\n",
+					 (u32)display->panel->cur_mode->dsi_mode_flags);
+			/*
+			 * The engine is already active. A failed refresh must not
+			 * make bridge_pre_enable() power off the inherited screen.
+			 */
+			mutex_unlock(&display->display_lock);
+		}
+
 		dsi_display_panel_id_notification(display);
 
 		return 0;
