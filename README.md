@@ -8,6 +8,19 @@ nine common-kernel overrides. The kernel source is pinned at
 [c3520594](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-6.18/tree/c3520594aa3bd0c0ea1bb37a20e61e204aaf222c).
 A full clean build of the combined public repositories remains unverified.
 
+**Goodix SPI names.** Pong reports `spi:brl-d` on SPI0. The SPI ID table
+now includes `brl-a`, `brl-b`, `brl-d` and `nottingham`, and retains
+`gtx8_spi`. The driver checks the device tree match before changing bus
+settings. Keep the SPI resume ordering from
+[97408ca8](https://github.com/Szmazwidi/android_kernel_nothing_sm8475-modules-6.18/commit/97408ca88283025e643ffc8e4b16c5d51b3d60ee).
+
+In isolated QEMU boots with the 6.18.66 kernel, the module in build 326
+loaded by all five aliases using each of the three Android lookup tables.
+In build 311 the SPI name failed and the explicit module name worked.
+An unrelated name failed in all 18 boots. The test covered name lookup,
+dependency loading and registration. Physical input and wake after deep
+sleep still require testing on Pong.
+
 **Split BTF after relinking Linux 6.18.66.** Keep the matching `vmlinux`
 beside the arm64 `Image` for both freeze and final signing. The preparation
 step checks each module with BTF against that type table using `bpftool`.

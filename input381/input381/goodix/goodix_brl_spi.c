@@ -16,6 +16,7 @@
   */
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of_device.h>
 #include <linux/spi/spi.h>
 
 #include "goodix_ts_core.h"
@@ -208,6 +209,10 @@ static int goodix_spi_probe(struct spi_device *spi)
 {
 	int ret = 0;
 
+	/* An SPI modalias alone cannot identify the vendor or the IC type. */
+	if (!of_driver_match_device(&spi->dev, spi->dev.driver))
+		return -ENODEV;
+
 	ts_info("goodix spi probe in");
 
 	/* init spi_device */
@@ -287,8 +292,13 @@ static const struct of_device_id spi_matchs[] = {
 
 static const struct spi_device_id spi_id_table[] = {
 	{TS_DRIVER_NAME, 0},
+	{ "brl-a", 0 },
+	{ "brl-b", 0 },
+	{ "brl-d", 0 },
+	{ "nottingham", 0 },
 	{},
 };
+MODULE_DEVICE_TABLE(spi, spi_id_table);
 
 /*
  * Device IRQs are restored before the GENI controller regains runtime PM.

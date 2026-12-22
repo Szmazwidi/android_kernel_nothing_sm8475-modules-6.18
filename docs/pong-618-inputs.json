@@ -43,7 +43,7 @@
     "vidcCLS18/driver/vidc/src/venus_hfi_response.c": "13c2f38878fd6a70828272140902ce72856ab2bb39c32481a35179d7816c1b8c"
   },
   "goodix_spi": {
-    "input381/input381/goodix/goodix_brl_spi.c": "66ab0ffcb780b5e160692c21d9fdad2ae07db16e2671066cd64bb80beb219e31",
+    "input381/input381/goodix/goodix_brl_spi.c": "938c9d2df6489a754b58471c3827d7e7931f231d7d3066add39fc04de0ee7dcb",
     "input381/input381/goodix/goodix_ts_core.c": "fed51fec815b07c46c1d2c3f87bbbc6fb45aacdeb6c5d0e0be2a00982f250791",
     "input381/input381/goodix/goodix_ts_core.h": "aab5d3207a47164f49b95a6b351942d479495d407b65668306cd563a42e89ee4"
   },
